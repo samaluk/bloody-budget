@@ -4,6 +4,7 @@
   "scripts": {
     "test": "node oracle.mjs",
     "test:api": "node oracle.mjs --api",
+    "test:cli": "node oracle.mjs --cli",
     "test:recovery": "node oracle.mjs --recovery"
   },
   "dependencies": {

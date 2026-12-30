@@ -21,12 +21,15 @@ cd bench
 mise trust
 mise install
 mise exec -- npm ci --ignore-scripts --no-audit --no-fund
+mise exec -- npm run test:cli
 mise exec -- npm run test:api
 mise exec -- npm test
 mise exec -- npm run test:recovery
 ```
 
 Each run starts Actual 26.12.0 on a random loopback port with a generated password and a temporary budget. The harness checks SQLite integrity and compares the cached Merkle tree with `@actual-app/crdt`. It shuts down the server and removes its temporary data on exit.
+
+`test:cli` builds the binary, previews an import, checks the saved purchase with a fresh official client and receives an edit in the next CLI process. It compares envelope and tracking budgets and typed queries with Actual, exercises edits and deletions, then drops a write receipt to verify recovery. The entire run downloads one ZIP.
 
 `test:api` imports the same purchase through Blood and `@actual-app/api` and compares the result after applying rules from both clients. Fresh official clients verify the edits, split transactions, transfers, merges, deletions and reimports. Each new Blood process reuses the original download.
 

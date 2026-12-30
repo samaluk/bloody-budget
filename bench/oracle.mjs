@@ -12,12 +12,23 @@ import * as api from '@actual-app/api'
 import { create, fromBinary, merkle, MessageSchema, SyncRequestSchema, SyncResponseSchema, Timestamp, toBinary } from '@actual-app/crdt'
 
 import { seedRules, verifyApi } from './api.mjs'
+import { verifyCli } from './cli.mjs'
 
+process.env.TZ = 'UTC'
 const workspace = resolve(import.meta.dirname, '..')
 const lockfile = join(workspace, 'package.lock')
 const locked = await readFile(lockfile)
 execFileSync('blood', ['pkg', 'fetch'], { cwd: workspace, stdio: 'inherit' })
 assert.deepEqual(await readFile(lockfile), locked, 'blood pkg fetch changed package.lock')
+
+const checkingCli = process.argv.includes('--cli')
+const binary = join(workspace, '.build', 'bench', 'bloody-budget')
+if (checkingCli) {
+  await mkdir(join(workspace, '.build', 'bench'), { recursive: true })
+  execFileSync('blood', ['--frozen', 'build', 'budgetcli.main', '--dev', '-o', binary], {
+    cwd: workspace, stdio: 'inherit',
+  })
+}
 
 const root = await mkdtemp(join(tmpdir(), 'bloody-budget-'))
 const password = randomBytes(24).toString('hex')
@@ -26,7 +37,8 @@ const logs = []
 const paths = new Set(['/account/login', '/sync/list-user-files', '/sync/download-user-file', '/sync/sync'])
 const checkingApi = process.argv.includes('--api')
 const recovery = process.argv.includes('--recovery')
-let dropped = false
+let interruptWrite = recovery
+let retry
 let imported
 let activeTest
 
@@ -74,17 +86,20 @@ function observer(url) {
         call.sent = request.messages.length
         call.received = response.messages.length
         call.since = request.since
-        if (call.sent && !imported) {
-          imported = request.messages.map(message => message.timestamp)
-          if (recovery) {
-            dropped = true
+        if (call.sent) {
+          const stamps = request.messages.map(message => message.timestamp)
+          imported ??= stamps
+          if (interruptWrite) {
+            interruptWrite = false
+            retry = stamps
             logs.push(call)
             res.writeHead(503).end()
             return
           }
-        } else if (dropped && call.sent) {
-          assert.deepEqual(request.messages.map(message => message.timestamp), imported)
-          dropped = false
+          if (retry) {
+            assert.deepEqual(stamps, retry)
+            retry = undefined
+          }
         }
       }
       logs.push(call)
@@ -167,7 +182,7 @@ async function native(port, group, phase, expectedRows = 1) {
   const replay = recovery && returning
   assert.deepEqual(syncs.map(call => [call.sent, call.received]), [replay ? [7, 8] : [0, 1], [returning ? 0 : 7, 0], [0, 0]])
   if (replay) {
-    assert.equal(dropped, false)
+    assert.equal(retry, undefined)
     console.log('Reopen · 0 ZIP · 7 identical cells retried · 1 new edit · idle sync 0/0')
     return
   }
@@ -203,19 +218,26 @@ async function verify(url, port) {
   const { id, group, file } = await fixture(url, 'author', async lib => {
     assert.deepEqual(await lib.send('create-budget', { budgetName: 'Fixture', avoidUpload: true }), {})
     const id = await api.createAccount({ name: 'Checking' })
-    if (checkingApi) await seedRules()
+    if (checkingApi || checkingCli) await seedRules()
     assert.deepEqual(await lib.send('upload-budget', {}), {})
     const remote = (await api.getBudgets()).find(file => file.state === 'remote')
     await api.updateAccount(id, { name: 'Everyday' })
     await api.sync()
     return { id, group: remote.groupId, file: remote.cloudFileId }
   })
-  if (checkingApi) {
+  if (checkingApi || checkingCli) {
     const run = (phase, rows) => native(port, group, phase, rows)
     const visit = (directory, action) => fixture(url, directory, async () => {
       await api.downloadBudget(group)
       await action()
     })
+    if (checkingCli) {
+      return verifyCli({
+        binary, root, server: `http://${host}:${port}`, group, password, account: id, logs, visit, verifyCache,
+        track: child => { activeTest = child },
+        interrupt: () => { interruptWrite = true },
+      })
+    }
     return verifyApi(run, visit, id)
   }
   await native(port, group, recovery ? 'interrupt' : 'import')
@@ -256,7 +278,7 @@ const url = `http://${host}:${port}`
 const proxy = observer(url)
 const server = spawn(process.execPath, [join(import.meta.dirname, 'node_modules/.bin/actual-server')], {
   cwd: root,
-  env: { HOME: root, ACTUAL_HOSTNAME: host, ACTUAL_PORT: String(port), ACTUAL_DATA_DIR: root },
+  env: { HOME: root, TZ: 'UTC', ACTUAL_HOSTNAME: host, ACTUAL_PORT: String(port), ACTUAL_DATA_DIR: root },
   stdio: ['ignore', 'pipe', 'inherit'],
 })
 const stopped = once(server, 'exit')
