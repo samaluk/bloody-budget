@@ -46,6 +46,7 @@ jobs:
         run: |
           mkdir -m 700 "$XDG_CACHE_HOME" "$BLOOD_PKG_CACHE"
           mise exec -- npm run test:cli
+          mise exec -- npm run test:encrypted
           mise exec -- npm test
           mise exec -- npm run test:api
           mise exec -- npm run test:recovery

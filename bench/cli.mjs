@@ -10,7 +10,7 @@ import { verifyBudgets } from './budgets.mjs'
 import { verifyCommands } from './commands.mjs'
 import { verifyQueries } from './queries.mjs'
 
-export async function verifyCli({ binary, root, server, group, password, account, logs, visit, verifyCache, track, interrupt }) {
+export async function verifyCli({ binary, root, server, group, password, encryption, account, logs, visit, verifyCache, track, interrupt }) {
   const directory = join(root, 'blood')
   const file = join(root, 'password')
   const env = {
@@ -29,6 +29,7 @@ export async function verifyCli({ binary, root, server, group, password, account
     const [[code], out, err] = await Promise.all([finished, text(child.stdout), text(child.stderr)])
     track(undefined)
     assert.ok(!out.includes(password) && !err.includes(password), 'A password was printed')
+    if (encryption) assert.ok(!out.includes(encryption.password) && !err.includes(encryption.password))
     assert.equal(code, status, `${args[0]} exited with ${code}. ${err}`)
     assert.equal(status ? out : err, '')
     const result = (status ? err : out).trim()
@@ -54,6 +55,7 @@ export async function verifyCli({ binary, root, server, group, password, account
   await symlink(file, alias)
   await run(['login', '--password-file', alias], { status: 1 })
   assert.ok(logs.length === 2 && logs.every(call => call.path === '/account/login'))
+  await encryption?.prepare(run, env, root, logs)
   const downloaded = await run(['download'])
   assert.deepEqual(downloaded, { downloaded: true, sync: { sent: 0, received: 1, rounds: 1 } })
   const accounts = await run(['accounts'])
@@ -96,6 +98,7 @@ export async function verifyCli({ binary, root, server, group, password, account
     await api.updateTransaction(row.id, { notes: 'Edited in Actual' })
     await api.sync()
   })
+  await encryption?.rejectEdit(run, directory)
   const sync = await run(['sync'])
   assert.deepEqual(sync, { downloaded: false, sync: { sent: 0, received: 1, rounds: 1 } })
   assert.equal((await run(list))[0].notes, 'Edited in Actual')
@@ -112,6 +115,7 @@ export async function verifyCli({ binary, root, server, group, password, account
   })
   assert.match(problem.error, /Saved locally.*sync/)
   assert.equal(problem.saved_locally, true)
+  await encryption?.rejectDowngrade(run, logs)
   assert.ok((await run(['sync'])).sync.sent > 0)
   assert.deepEqual((await run(['sync'])).sync, { sent: 0, received: 0, rounds: 1 })
   await visit('retry', async () => {

@@ -13,6 +13,7 @@ import { create, fromBinary, merkle, MessageSchema, SyncRequestSchema, SyncRespo
 
 import { seedRules, verifyApi } from './api.mjs'
 import { verifyCli } from './cli.mjs'
+import { encryptedTrial } from './encryption.mjs'
 
 process.env.TZ = 'UTC'
 const workspace = resolve(import.meta.dirname, '..')
@@ -21,7 +22,8 @@ const locked = await readFile(lockfile)
 execFileSync('blood', ['pkg', 'fetch'], { cwd: workspace, stdio: 'inherit' })
 assert.deepEqual(await readFile(lockfile), locked, 'blood pkg fetch changed package.lock')
 
-const checkingCli = process.argv.includes('--cli')
+const encryption = process.argv.includes('--encrypted') ? encryptedTrial() : undefined
+const checkingCli = !!encryption || process.argv.includes('--cli')
 const binary = join(workspace, '.build', 'bench', 'bloody-budget')
 if (checkingCli) {
   await mkdir(join(workspace, '.build', 'bench'), { recursive: true })
@@ -35,6 +37,10 @@ const password = randomBytes(24).toString('hex')
 const host = '127.0.0.1'
 const logs = []
 const paths = new Set(['/account/login', '/sync/list-user-files', '/sync/download-user-file', '/sync/sync'])
+if (encryption) {
+  paths.add('/sync/user-get-key')
+  paths.add('/sync/get-user-file-info')
+}
 const checkingApi = process.argv.includes('--api')
 const recovery = process.argv.includes('--recovery')
 let interruptWrite = recovery
@@ -75,14 +81,17 @@ function observer(url) {
       for (const key of ['content-type', 'x-actual-token', 'x-actual-file-id']) {
         if (req.headers[key]) headers[key] = req.headers[key]
       }
+      encryption?.inspect(req.url, body, headers)
       const reply = await fetch(url + req.url, {
         method: req.method, headers, body: req.method === 'GET' ? undefined : body, redirect: 'error',
       })
-      const bytes = Buffer.from(await reply.arrayBuffer())
+      let bytes = Buffer.from(await reply.arrayBuffer())
+      if (reply.ok && encryption) bytes = encryption.response(req.url, bytes)
       const call = { path: req.url }
       if (reply.ok && req.url === '/sync/sync') {
         const request = fromBinary(SyncRequestSchema, body)
         const response = fromBinary(SyncResponseSchema, bytes)
+        if (encryption) bytes = encryption.exchange(request, response, bytes)
         call.sent = request.messages.length
         call.received = response.messages.length
         call.since = request.since
@@ -119,7 +128,9 @@ async function verifyCache(directory, phase, expectedRows) {
   const cache = join(directory, budgets[0].name)
   assert.equal((await stat(cache)).mode & 0o077, 0)
   const path = join(cache, 'db.sqlite')
-  assert.ok(!(await readFile(path)).includes(password))
+  const contents = await readFile(path)
+  assert.ok(!contents.includes(password))
+  encryption?.checkCache(contents)
   const db = new DatabaseSync(path, { readOnly: true })
   try {
     assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check, 'ok')
@@ -220,7 +231,9 @@ async function verify(url, port) {
     const id = await api.createAccount({ name: 'Checking' })
     if (checkingApi || checkingCli) await seedRules()
     assert.deepEqual(await lib.send('upload-budget', {}), {})
+    if (encryption) assert.deepEqual(await lib.send('key-make', { password: encryption.password }), {})
     const remote = (await api.getBudgets()).find(file => file.state === 'remote')
+    assert.equal(!!remote.encryptKeyId, !!encryption)
     await api.updateAccount(id, { name: 'Everyday' })
     await api.sync()
     return { id, group: remote.groupId, file: remote.cloudFileId }
@@ -228,12 +241,12 @@ async function verify(url, port) {
   if (checkingApi || checkingCli) {
     const run = (phase, rows) => native(port, group, phase, rows)
     const visit = (directory, action) => fixture(url, directory, async () => {
-      await api.downloadBudget(group)
+      await api.downloadBudget(group, { password: encryption?.password })
       await action()
     })
     if (checkingCli) {
       return verifyCli({
-        binary, root, server: `http://${host}:${port}`, group, password, account: id, logs, visit, verifyCache,
+        binary, root, server: `http://${host}:${port}`, group, password, encryption, account: id, logs, visit, verifyCache,
         track: child => { activeTest = child },
         interrupt: () => { interruptWrite = true },
       })
