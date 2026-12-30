@@ -1,0 +1,21 @@
+namespace actual
+
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct Account {
+    pub id: str
+    pub name: str
+    pub offbudget: bool
+    pub closed: bool
+    pub balance_current: Option<i64>
+    pub account_group_id: Option<str>
+}
+
+pub fn Budget.get_accounts(budget: Budget) -> Vec<Account>
+    needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, std.sys.IoError, Error } {
+    let path = database_path(budget)?
+    provide { sql.sqlite.Open(path, .{}) } {
+        let _ = cursor(budget)?
+        sql"SELECT id, name, offbudget, closed, balance_current, account_group_id
+            FROM accounts WHERE tombstone = 0 ORDER BY sort_order, name".query_as<Account>()?
+    }
+}
