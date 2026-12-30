@@ -38,7 +38,7 @@ jobs:
         run: |
           mise install
           mise exec -- npm ci --ignore-scripts --no-audit --no-fund
-      - name: Check a real sync, a lost receipt and an older edit
+      - name: Verify API mutations, incremental sync and recovery
         working-directory: bench
         env:
           XDG_CACHE_HOME: ${{ runner.temp }}/oracle-cache
@@ -46,5 +46,6 @@ jobs:
         run: |
           mkdir -m 700 "$XDG_CACHE_HOME" "$BLOOD_PKG_CACHE"
           mise exec -- npm test
+          mise exec -- npm run test:api
           mise exec -- npm run test:recovery
       - run: git diff --exit-code -- package.lock bench/package-lock.json

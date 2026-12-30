@@ -3,6 +3,7 @@
   "type": "module",
   "scripts": {
     "test": "node oracle.mjs",
+    "test:api": "node oracle.mjs --api",
     "test:recovery": "node oracle.mjs --recovery"
   },
   "dependencies": {
