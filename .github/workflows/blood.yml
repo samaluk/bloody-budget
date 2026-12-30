@@ -33,3 +33,18 @@ jobs:
           mkdir -m 700 "$XDG_CACHE_HOME" "$BLOOD_PKG_CACHE"
           mise exec -- hk check --all
       - run: git diff --exit-code -- package.lock
+      - name: Install the isolated Actual oracle
+        working-directory: bench
+        run: |
+          mise install
+          mise exec -- npm ci --ignore-scripts --no-audit --no-fund
+      - name: Check a real sync, a lost receipt and an older edit
+        working-directory: bench
+        env:
+          XDG_CACHE_HOME: ${{ runner.temp }}/oracle-cache
+          BLOOD_PKG_CACHE: ${{ runner.temp }}/oracle-packages
+        run: |
+          mkdir -m 700 "$XDG_CACHE_HOME" "$BLOOD_PKG_CACHE"
+          mise exec -- npm test
+          mise exec -- npm run test:recovery
+      - run: git diff --exit-code -- package.lock bench/package-lock.json
