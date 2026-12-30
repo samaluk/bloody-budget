@@ -68,7 +68,13 @@ priv fn acquire(budget: Budget) -> std.os.Fd needs { std.sys.Fs } fails { std.sy
     move fd
 }
 
-pub fn Session.download_budget(session: Session, sync_id: str) -> Budget
+@derive(Copy, Eq, Show, std.Json)
+pub struct OpenResult {
+    pub downloaded: bool
+    pub sync: SyncResult
+}
+
+pub fn Session.open_budget(session: Session, sync_id: str) -> (Budget, OpenResult)
     needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random }
     fails { Error, sql.Error, std.sys.IoError, std.os.Errno } {
     let file = resolve_file(session, sync_id)?
@@ -78,8 +84,15 @@ pub fn Session.download_budget(session: Session, sync_id: str) -> Budget
     let budget = Budget { session: session.clone(), group: sync_id.clone(), file, directory: std.path.join(root, key) }
     let fd = acquire(budget)?
     defer std.sys.Fs.close_quiet(move fd)
-    if !std.sys.Fs.exists(budget.directory)? { install(budget)? }
-    let _ = sync_locked(budget)?
+    let downloaded = !std.sys.Fs.exists(budget.directory)?
+    if downloaded { install(budget)? }
+    (budget, OpenResult { downloaded, sync: sync_locked(budget)? })
+}
+
+pub fn Session.download_budget(session: Session, sync_id: str) -> Budget
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error, sql.Error, std.sys.IoError, std.os.Errno } {
+    let (budget, _) = session.open_budget(sync_id)?
     budget
 }
 

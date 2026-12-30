@@ -1,0 +1,160 @@
+namespace budgetcli
+
+@derive(cli.Command)
+@cli.Command(name: "bloody-budget", version: "0.1.0", about: "Manage an Actual budget and sync incremental changes.")
+priv struct Options {
+    @cli.Command(help: "Actual URL or BLOODY_BUDGET_SERVER") priv server: Option<str>
+    @cli.Command(help: "Budget sync ID or BLOODY_BUDGET_SYNC_ID") priv sync_id: Option<str>
+    @cli.Command(help: "Cache directory or BLOODY_BUDGET_DATA_DIR") priv data_dir: Option<str>
+    @cli.Command(help: "Private password file or BLOODY_BUDGET_PASSWORD_FILE") priv password_file: Option<str>
+    @cli.Command(help: "Print JSON") priv json: bool
+    priv action: Action
+}
+
+@derive(cli.Command)
+priv enum Action {
+    @cli.Command(help: "Check the server password") Login,
+    @cli.Command(help: "Download or reopen a budget") Download,
+    @cli.Command(help: "Exchange pending changes") Sync,
+    @cli.Command(help: "List and manage accounts") Accounts { action: AccountAction },
+    @cli.Command(help: "List and edit transactions") Transactions { action: TransactionAction },
+    @cli.Command(help: "Match and import bank transactions") Import {
+        @cli.Command(help: "Destination account ID") account: str,
+        @cli.Command(help: "JSON array file or - for stdin", default: "-") file: str,
+        @cli.Command(help: "Preview without writing") dry_run: bool,
+        @cli.Command(help: "Allow a previously deleted bank ID", conflicts: "respect_deletions") reimport_deleted: bool,
+        @cli.Command(help: "Keep previously deleted bank IDs deleted") respect_deletions: bool,
+        @cli.Command(help: "Preserve payee name capitalization") original_names: bool,
+        @cli.Command(help: "Leave new rows uncleared by default") uncleared: bool,
+        @cli.Command(help: "Adopt bank dates on matching rows") update_dates: bool,
+        @cli.Command(help: "Skip automatic transfer creation") no_transfers: bool,
+    },
+    @cli.Command(help: "List and manage payees") Payees { action: PayeeAction },
+    @cli.Command(help: "List and manage categories and groups") Categories { action: CategoryAction },
+    @cli.Command(help: "List and manage import rules") Rules { action: RuleAction },
+    @cli.Command(help: "Query transactions, totals and groups") Query { action: QueryAction },
+    @cli.Command(help: "View and allocate monthly funds") Budget { action: BudgetAction },
+}
+
+priv struct Output {
+    priv body: str
+    priv saved: bool = false
+}
+
+priv fn saved(json: bool, text: str) -> Output {
+    Output { body: if json { r#"{"ok":true}"# } else { text.clone() }, saved: true }
+}
+
+@derive(std.Json)
+priv struct Created { priv id: str }
+
+priv fn created(json: bool, id: str) -> Output {
+    let body = if json { std.json.encode(Created { id: id.clone() }) } else { "Created ${std.text.escape_term_hazards(id)}" }
+    Output { body, saved: true }
+}
+
+priv fn execute(budget: actual.Budget, opened: actual.OpenResult, command: Action, json: bool) -> Output
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { cli.Usage, actual.Error, sql.Error, std.sys.IoError, std.os.Errno, std.json.Bad } {
+    match command {
+        .Login => fail cli.refuse("Login needs no budget"),
+        .Download | .Sync => {
+            let source = if opened.downloaded { "Downloaded" } else { "Reopened" }
+            let s = opened.sync
+            let text = "$source budget · ${s.sent} sent · ${s.received} received · ${s.rounds} rounds"
+            Output { body: if json { std.json.encode(opened) } else { text } }
+        },
+        .Payees { action } => payees(budget, action, json)?,
+        .Categories { action } => categories(budget, action, json)?,
+        .Rules { action } => rules(budget, action, json)?,
+        .Query { action } => queries(budget, action, json)?,
+        .Budget { action } => budgets(budget, action, json)?,
+        .Accounts { action } => accounts(budget, action, json)?,
+        .Transactions { action } => transactions(budget, action, json)?,
+        .Import { account, file, dry_run, reimport_deleted, respect_deletions, original_names, uncleared, update_dates, no_transfers } => {
+            let policy: Option<bool> = if reimport_deleted || respect_deletions { .Some(reimport_deleted) } else { .None }
+            let options = actual.ImportOptions {
+                dry_run, reimport_deleted: policy, default_cleared: !uncleared, update_dates, run_transfers: !no_transfers,
+                payee_name_normalization: if original_names { "original" } else { "title-case" },
+            }
+            import_rows(budget, account, file, options, json)?
+        },
+    }
+}
+
+@derive(Copy)
+priv struct PendingSync {}
+
+priv fn run(opts: Options) -> str
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio }
+    fails { cli.Usage, actual.Error, sql.Error, std.sys.IoError, std.os.Errno, std.Malformed, std.json.Bad, PendingSync } {
+    let server_url = opts.server ?? std.sys.Env.var("BLOODY_BUDGET_SERVER") ?? ""
+    if server_url.is_empty() { fail cli.refuse("Supply --server or set BLOODY_BUDGET_SERVER") }
+    let group = opts.sync_id ?? std.sys.Env.var("BLOODY_BUDGET_SYNC_ID") ?? ""
+    let login = opts.action is .Login
+    if !login && group.is_empty() { fail cli.refuse("Supply --sync-id or set BLOODY_BUDGET_SYNC_ID") }
+    let session = actual.init(actual.Config {
+        server_url: server_url.clone(), password: password(opts.password_file)?,
+        data_dir: if login { "." } else { data_dir(opts.data_dir)? },
+    })?
+    if login { return if opts.json { r#"{"authenticated":true}"# } else { "Authenticated" } }
+    let (budget, opened) = session.open_budget(group)?
+    let output = execute(budget, opened, opts.action, opts.json)?
+    if output.saved {
+        try { let _ = budget.sync()? } catch { _ => fail PendingSync {} }
+    }
+    output.body
+}
+
+@derive(std.Json)
+priv struct Failure {
+    priv error: str
+    @std.Json(omit_empty) priv saved_locally: Option<bool> = .None
+}
+
+priv fn report(json: bool, code: u8, message: str, saved_locally: Option<bool> = .None) -> u8 needs { std.sys.Stdio } {
+    if json { std.sys.Stdio.eprintln(std.json.encode(Failure { error: message.clone(), saved_locally })) }
+    else { std.sys.Stdio.eprintln("bloody-budget: ${std.text.escape_term_hazards(message)}") }
+    code
+}
+
+priv fn cli_main(args: Vec<str>) -> u8
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } {
+    let opts = try { cli.parse<Options>(args)? } catch {
+        usage => {
+            if usage.code == 0 || !args.contains("--json") { return cli.report(usage) }
+            return report(true, 2, usage.message.trim())
+        },
+    }
+    let json = opts.json
+    try {
+        let body = run(opts)?
+        std.sys.Stdio.write_out("$body\n")?
+        0
+    } catch {
+        cli.Usage { message, .. } => report(json, 2, message),
+        std.json.Bad { at, .. } => report(json, 2, "Invalid JSON input at byte $at"),
+        std.Malformed { .. } => report(json, 2, "Expected valid UTF-8"),
+        std.sys.IoError { kind, .. } => report(json, 1, "I/O failure ($kind)"),
+        std.os.Errno { .. } => report(json, 1, "Operating system failure"),
+        actual.Error.Authentication => report(json, 1, "Authentication failed"),
+        actual.Error.InvalidConfiguration => report(json, 2, "Check the server URL and data directory. HTTP requires loopback."),
+        actual.Error.BudgetNotFound => report(json, 1, "No active budget matched the sync ID"),
+        actual.Error.EncryptedBudget => report(json, 1, "Encrypted budgets are unsupported"),
+        actual.Error.Transport => report(json, 1, "Could not reach the Actual server"),
+        PendingSync {} => report(json, 1, "Saved locally. Run sync to retry the exchange.", .Some(true)),
+        sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation |
+        sql.Error.Constraint | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction |
+        sql.Error.MigrationMismatch { .. } | sql.Error.Usage | sql.Error.Internal => report(json, 1, "Database failure"),
+        error => report(json, 1, "$error"),
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        cli_main(std.os.args())
+    }
+}

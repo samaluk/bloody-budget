@@ -1,0 +1,198 @@
+namespace actual
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct BudgetTotals {
+    @std.Json(omit_empty) pub budgeted: Option<i64> = .None
+    @std.Json(omit_empty) pub spent: Option<i64> = .None
+    @std.Json(omit_empty) pub received: Option<i64> = .None
+    @std.Json(omit_empty) pub balance: Option<i64> = .None
+}
+
+@derive(std.Json)
+pub struct BudgetCategory {
+    pub id: str
+    pub name: str
+    pub group_id: str
+    pub is_income: bool
+    pub hidden: bool
+    @std.Json(flatten) pub totals: BudgetTotals
+    @std.Json(omit_empty) pub carryover: Option<bool> = .None
+}
+
+@derive(std.Json)
+pub struct BudgetGroup {
+    pub id: str
+    pub name: str
+    pub is_income: bool
+    pub hidden: bool
+    @std.Json(flatten) pub totals: BudgetTotals
+    pub categories: Vec<BudgetCategory>
+}
+
+@derive(std.Json)
+pub struct BudgetMonth {
+    pub month: str
+    @std.Json(rename: "incomeAvailable") pub income_available: Option<i64> = .None
+    @std.Json(rename: "lastMonthOverspent") pub last_month_overspent: Option<i64> = .None
+    @std.Json(rename: "forNextMonth") pub for_next_month: Option<i64> = .None
+    @std.Json(rename: "totalBudgeted") pub total_budgeted: i64 = 0
+    @std.Json(rename: "toBudget") pub to_budget: Option<i64> = .None
+    @std.Json(rename: "fromLastMonth") pub from_last_month: Option<i64> = .None
+    @std.Json(rename: "totalIncome") pub total_income: i64 = 0
+    @std.Json(rename: "totalSpent") pub total_spent: i64 = 0
+    @std.Json(rename: "totalBalance") pub total_balance: i64 = 0
+    @std.Json(rename: "categoryGroups") pub category_groups: Vec<BudgetGroup> = []
+}
+
+@derive(sql.Row)
+priv struct Allocation {
+    priv month: i64
+    priv category: str
+    priv amount: i64
+    priv carryover: bool
+}
+
+@derive(sql.Row)
+priv struct Activity { priv month: i64, priv category: str, priv amount: i64 }
+
+@derive(Copy)
+priv struct Cell {
+    priv budgeted: i64 = 0
+    priv activity: i64 = 0
+    priv carryover: bool = false
+}
+
+priv fn budget_cells(bounds: BudgetRange, through: i64) -> Map<str, Cell> needs { sql.Db } fails { Error, sql.Error } {
+    let table = sql.ident(budget_table(bounds.tracking))
+    let first = month_key(bounds.first)
+    let last = month_key(through)
+    let allocations = sql"SELECT month, category, IFNULL(amount, 0) AS amount, IFNULL(carryover, 0) AS carryover
+        FROM $table WHERE month BETWEEN $first AND $last AND category IS NOT NULL".query_as<Allocation>()?
+    let cells = Map.new<str, Cell>()
+    for row in allocations {
+        let key = "${row.month}-${row.category}"
+        if cells.contains(key) { fail .InvalidCache }
+        cells.insert(key, Cell { budgeted: budget_amount(row.amount)?, carryover: row.carryover })
+    }
+    let activity = sql"SELECT t.date / 100 AS month, t.category, sum(t.amount) AS amount
+        FROM v_transactions_internal_alive t JOIN accounts a ON a.id = t.account
+        WHERE t.date BETWEEN ${first * 100 + 1} AND ${last * 100 + 31} AND t.category IS NOT NULL AND a.offbudget = 0
+        GROUP BY t.category, t.date / 100".query_as<Activity>()?
+    for row in activity {
+        let key = "${row.month}-${row.category}"
+        let cell = cells.lookup(key) ?? Cell {}
+        cell.activity = budget_amount(row.amount)?
+        cells.insert(key, cell)
+    }
+    cells
+}
+
+@derive(Copy)
+priv struct Sums { priv budgeted: i64 = 0, priv activity: i64 = 0, priv balance: i64 = 0 }
+
+priv fn totals(sums: Sums, income: bool, tracking: bool) -> BudgetTotals {
+    if income && !tracking { return BudgetTotals { received: .Some(sums.activity) } }
+    BudgetTotals {
+        budgeted: .Some(sums.budgeted), balance: .Some(sums.balance),
+        received: if income { .Some(sums.activity) } else { .None },
+        spent: if income { .None } else { .Some(sums.activity) },
+    }
+}
+
+priv struct Rollover {
+    priv balances: Map<str, i64> = Map.new<str, i64>()
+    priv funds: i64 = 0
+    priv overspent: i64 = 0
+}
+
+priv fn roll_category(mut next: Rollover, category: Category, cell: Cell, tracking: bool) -> Sums fails { Error } {
+    if category.is_income && !tracking { return Sums { activity: cell.activity } }
+    let prior = next.balances.lookup(category.id) ?? 0
+    let net = if category.is_income { -cell.activity } else { cell.activity }
+    let balance = budget_amount(prior + cell.budgeted + net)?
+    let carry = if cell.carryover { balance } else if tracking { 0 } else { std.num.max(0, balance) }
+    next.balances.insert(category.id.clone(), carry)
+    if !tracking && !cell.carryover && balance < 0 { next.overspent = budget_amount(next.overspent + balance)? }
+    Sums { budgeted: cell.budgeted, activity: cell.activity, balance }
+}
+
+priv fn summarize(groups: [CategoryGroup], cells: Map<str, Cell>, period: i64, tracking: bool, render: bool,
+    mut next: Rollover, held: Option<i64>) -> BudgetMonth fails { Error } {
+    let result = BudgetMonth { month: month_name(period), for_next_month: held }
+    let overspent = next.overspent
+    next.overspent = 0
+    let automatic = 0i64
+    let key = month_key(period)
+    for group in groups {
+        let rows = Vec.new<BudgetCategory>()
+        let sums = Sums {}
+        for cat in group.categories {
+            let cell = cells.lookup("$key-${cat.id}") ?? Cell {}
+            let values = roll_category(mut next, cat, cell, tracking)?
+            if cat.is_income && cell.carryover { automatic = budget_amount(automatic + cell.activity)? }
+            if !tracking || !cat.hidden {
+                sums.activity = budget_amount(sums.activity + values.activity)?
+                sums.budgeted = budget_amount(sums.budgeted + values.budgeted)?
+                sums.balance = budget_amount(sums.balance + values.balance)?
+            }
+            if render {
+                rows.push(BudgetCategory {
+                    id: cat.id.clone(), name: cat.name.clone(), group_id: cat.group_id.clone(), is_income: cat.is_income,
+                    hidden: cat.hidden, totals: totals(values, cat.is_income, tracking),
+                    carryover: if cat.is_income && !tracking { .None } else { .Some(cell.carryover) },
+                })
+            }
+        }
+        if group.is_income {
+            result.total_income = sums.activity
+        } else if !tracking || !group.hidden {
+            result.total_budgeted = budget_amount(result.total_budgeted + sums.budgeted)?
+            result.total_spent = budget_amount(result.total_spent + sums.activity)?
+            result.total_balance = budget_amount(result.total_balance + sums.balance)?
+        }
+        if render {
+            result.category_groups.push(BudgetGroup {
+                id: group.id.clone(), name: group.name.clone(), is_income: group.is_income,
+                hidden: group.hidden, totals: totals(sums, group.is_income, tracking), categories: rows,
+            })
+        }
+    }
+    if !tracking {
+        result.total_budgeted = -result.total_budgeted
+        let available = budget_amount(result.total_income + next.funds)?
+        result.from_last_month = .Some(next.funds)
+        result.last_month_overspent = .Some(overspent)
+        result.income_available = .Some(available)
+        let manual = held ?? 0
+        result.for_next_month = .Some(manual)
+        next.funds = budget_amount(available + overspent + result.total_budgeted)?
+        result.to_budget = .Some(budget_amount(next.funds - (if manual == 0 { automatic } else { manual }))?)
+    }
+    result
+}
+
+priv fn budget_month(month: str) -> BudgetMonth needs { sql.Db, std.sys.Clock } fails { Error, sql.Error } {
+    let bounds = budget_range()?
+    let target = require_month(month, bounds)?
+    let groups = category_groups(.None)?
+    let cells = budget_cells(bounds, target)?
+    let next = Rollover {}
+    let index = bounds.first
+    while index < target {
+        let _ = summarize(groups, cells, index, bounds.tracking, false, mut next, .None)?
+        index += 1
+    }
+    let held = sql"SELECT buffered FROM zero_budget_months WHERE id = $month".scalar_opt<i64>()?
+    if held is .Some(amount) { let _ = budget_amount(amount)? }
+    summarize(groups, cells, target, bounds.tracking, true, mut next, held)?
+}
+
+pub fn Budget.get_budget_month(budget: Budget, month: str) -> BudgetMonth
+    needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error, std.sys.IoError } {
+    provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
+        let _ = cursor(budget)?
+        sql.tx(|mut tx: sql.Tx| -> BudgetMonth {
+            provide { sql.InTx(tx.id()) } { budget_month(month)? }
+        })?
+    }
+}

@@ -1,0 +1,110 @@
+namespace actual
+
+priv fn budget_amount(amount: i64) -> i64 fails { Error } {
+    if amount < -2_251_799_813_685_247 || amount > 2_251_799_813_685_247 { fail .InvalidAmount }
+    amount
+}
+
+@derive(sql.Row)
+priv struct AllocationRow { priv id: str, priv month: i64, priv amount: i64 }
+
+priv fn allocations(table: str, category: str, first: i64, last: i64) -> Map<i64, AllocationRow>
+    needs { sql.Db } fails { Error, sql.Error } {
+    let existing = sql"SELECT id, month, IFNULL(amount, 0) AS amount FROM ${sql.ident(table)} WHERE category = $category
+        AND month BETWEEN ${month_key(first)} AND ${month_key(last)}".query_as<AllocationRow>()?
+    let rows = Map.new<i64, AllocationRow>()
+    for row in existing {
+        if rows.contains(row.month) { fail .InvalidCache }
+        rows.insert(row.month, row.clone())
+    }
+    rows
+}
+
+priv fn allocation_id(mut edits: Changes, table: str, category: str, key: i64, existing: Option<AllocationRow>) -> str {
+    if existing is .Some(row) { return row.id.clone() }
+    let id = "$key-$category"
+    put(mut edits, table, id, "month", .Int(key))
+    put(mut edits, table, id, "category", sql.text(category))
+    id
+}
+
+priv fn transfer_allocations(mut edits: Changes, source: str, target: str)
+    needs { sql.Db, std.sys.Clock } fails { Error, sql.Error } {
+    let bounds = budget_range()?
+    let table = budget_table(bounds.tracking)
+    let from = allocations(table, source, bounds.first, bounds.end)?
+    if from.is_empty() { return }
+    let to = allocations(table, target, bounds.first, bounds.end)?
+    for row in from.values_view() {
+        let key = row.month
+        if row.amount == 0 { continue }
+        let existing = to.lookup(key)
+        let before = if existing is .Some(old) { budget_amount(old.amount)? } else { 0 }
+        let sum = budget_amount(before + budget_amount(row.amount)?)?
+        let id = allocation_id(mut edits, table, target, key, existing)
+        put(mut edits, table, id, "amount", .Int(sum))
+    }
+}
+
+pub fn Budget.set_budget_amount(budget: Budget, month: str, category: str, amount: i64)
+    needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error, std.sys.IoError } {
+    let index = parse_month(month)?
+    let value = budget_amount(amount)?
+    provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
+        mutate(budget, |mut edits: Changes| {
+            require_row("categories", category)?
+            let table = budget_table(tracking_budget()?)
+            let rows = allocations(table, category, index, index)?
+            let key = month_key(index)
+            let id = allocation_id(mut edits, table, category, key, rows.lookup(key))
+            put(mut edits, table, id, "amount", .Int(value))
+        })?
+    }
+}
+
+pub fn Budget.set_budget_carryover(budget: Budget, month: str, category: str, flag: bool)
+    needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error, std.sys.IoError } {
+    provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
+        mutate(budget, |mut edits: Changes| {
+            let range = budget_range()?
+            let first = require_month(month, range)?
+            let .Some(income) = sql"SELECT is_income FROM categories WHERE id = $category AND tombstone = 0".scalar_opt<bool>()?
+                else { fail Error.NotFound }
+            if income { fail .InvalidField }
+            let table = budget_table(range.tracking)
+            let rows = allocations(table, category, first, range.end)?
+            let index = first
+            while index <= range.end {
+                let key = month_key(index)
+                let id = allocation_id(mut edits, table, category, key, rows.lookup(key))
+                put(mut edits, table, id, "carryover", .Bool(flag))
+                index += 1
+            }
+        })?
+    }
+}
+
+pub fn Budget.hold_budget_for_next_month(budget: Budget, month: str, amount: i64) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error, std.sys.IoError } {
+    if budget_amount(amount)? <= 0 { fail .InvalidAmount }
+    provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
+        mutate(budget, |mut edits: Changes| -> bool {
+            let summary = budget_month(month)?
+            let available = summary.to_budget ?? 0
+            if available <= 0 { return false }
+            let held = budget_amount((summary.for_next_month ?? 0) + std.num.min(amount, available))?
+            put(mut edits, "zero_budget_months", month, "buffered", .Int(held))
+            true
+        })?
+    }
+}
+
+pub fn Budget.reset_budget_hold(budget: Budget, month: str)
+    needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error, std.sys.IoError } {
+    provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
+        mutate(budget, |mut edits: Changes| {
+            let _ = require_month(month, budget_range()?)?
+            put(mut edits, "zero_budget_months", month, "buffered", .Int(0))
+        })?
+    }
+}

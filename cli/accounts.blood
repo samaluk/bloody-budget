@@ -1,0 +1,63 @@
+namespace budgetcli
+
+@derive(cli.Command)
+priv enum AccountAction {
+    @cli.Command(root: true, help: "List accounts") List,
+    @cli.Command(help: "Open an account") Create {
+        name: str, offbudget: bool, closed: bool,
+        @cli.Command(default: "0", help: "Opening amount in minor units") initial_balance: i64,
+    },
+    @cli.Command(help: "Apply an account patch") Update {
+        id: str, @cli.Command(default: "-", help: "JSON object file or - for stdin") file: str,
+    },
+    @cli.Command(help: "Read the balance through a date") Balance {
+        id: str, @cli.Command(help: "Inclusive YYYY-MM-DD, defaults to today in UTC") cutoff: Option<str>,
+    },
+    @cli.Command(help: "Close an account, optionally transferring its balance") Close {
+        id: str, transfer_account: Option<str>, transfer_category: Option<str>,
+    },
+    @cli.Command(help: "Reopen a closed account") Reopen { id: str },
+    @cli.Command(help: "Delete an account and its transactions") Delete { id: str },
+}
+
+priv fn accounts(budget: actual.Budget, action: AccountAction, json: bool) -> Output
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { actual.Error, sql.Error, std.sys.IoError, std.os.Errno, std.json.Bad } {
+    match action {
+        .List => {
+            let rows = budget.get_accounts()?
+            if json { return Output { body: std.json.encode(rows) } }
+            let lines: Vec<str> = ["ID\tNAME\tSTATUS\tBUDGET"]
+            for row in rows {
+                let status = if row.closed { "closed" } else { "open" }
+                let kind = if row.offbudget { "off" } else { "on" }
+                lines.push("${std.text.escape_term_hazards(row.id)}\t${std.text.escape_term_hazards(row.name)}\t$status\t$kind")
+            }
+            Output { body: std.text.join(lines, "\n") }
+        },
+        .Create { name, offbudget, closed, initial_balance } => {
+            let id = budget.create_account(.{ name: name.clone(), offbudget, closed, initial_balance })?
+            created(json, id)
+        },
+        .Update { id, file } => {
+            budget.update_account(id, input<actual.AccountPatch>(file)?)?
+            saved(json, "Account updated")
+        },
+        .Balance { id, cutoff } => {
+            let amount = budget.get_account_balance(id, cutoff)?
+            Output { body: if json { "$amount" } else { "Balance $amount" } }
+        },
+        .Close { id, transfer_account, transfer_category } => {
+            budget.close_account(id, .{ transfer_account_id: transfer_account.clone(), transfer_category_id: transfer_category.clone() })?
+            saved(json, "Account closed")
+        },
+        .Reopen { id } => {
+            budget.reopen_account(id)?
+            saved(json, "Account reopened")
+        },
+        .Delete { id } => {
+            budget.delete_account(id)?
+            saved(json, "Account deleted")
+        },
+    }
+}

@@ -1,0 +1,176 @@
+namespace actual
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum SplitMode { Inline, None, All, Grouped }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum TransactionOrder { Default, DateAsc, DateDesc, AmountAsc, AmountDesc }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum TransactionGroup { Account, Payee, Category, Month, Date }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TransactionQuery {
+    pub account: Option<str> = .None
+    pub start: Option<str> = .None
+    pub end: Option<str> = .None
+    pub id: Option<str> = .None
+    pub category: Option<str> = .None
+    pub payee: Option<str> = .None
+    pub imported_id: Option<str> = .None
+    pub imported_payee: Option<str> = .None
+    pub notes: Option<str> = .None
+    pub cleared: Option<bool> = .None
+    pub reconciled: Option<bool> = .None
+    pub starting_balance: Option<bool> = .None
+    pub transfer: Option<bool> = .None
+    pub uncategorized: Option<bool> = .None
+    pub amount: Option<i64> = .None
+    pub min_amount: Option<i64> = .None
+    pub max_amount: Option<i64> = .None
+    pub splits: SplitMode = .Inline
+}
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TransactionPage {
+    pub order: TransactionOrder = .Default
+    pub limit: Option<u32> = .None
+    pub offset: u32 = 0
+}
+
+@derive(Copy, Eq, Show, std.Json, sql.Row)
+pub struct TransactionTotals {
+    pub count: u64
+    pub total: i64
+}
+
+@derive(Eq, Show, std.Json, sql.Row)
+pub struct TransactionBucket {
+    pub key: Option<str>
+    pub count: u64
+    pub total: i64
+}
+
+priv fn transaction_filters(query: TransactionQuery, aggregate: bool) -> (sql.Query, bool) fails { Error } {
+    let scope = Vec.new<sql.Query>()
+    if query.account is .Some(account) { scope.push(sql"account = $account") }
+    if query.start is .Some(start) { scope.push(sql"date >= ${date_repr(start)?}") }
+    if query.end is .Some(end) { scope.push(sql"date <= ${date_repr(end)?}") }
+    if query.start is .Some(start) && query.end is .Some(end) && start > end { fail .InvalidDate }
+    if query.min_amount is .Some(low) && query.max_amount is .Some(high) && low > high { fail .InvalidAmount }
+    if query.splits == .Inline || (aggregate && query.splits == .Grouped) { scope.push(sql"is_parent = 0") }
+    if query.splits == .None { scope.push(sql"parent_id IS NULL") }
+    let detail = sql.and_all([
+        sql.opt(query.id, |id| sql"id = $id"),
+        sql.opt(query.category, |id| sql"category = $id"),
+        sql.opt(query.payee, |id| sql"payee = $id"),
+        sql.opt(query.imported_id, |text| sql"imported_id = $text"),
+        sql.opt(query.imported_payee, |text| sql"imported_payee = $text"),
+        sql.opt(query.notes, |text| sql"notes = $text"),
+        sql.opt(query.cleared, |flag| sql"cleared = $flag"),
+        sql.opt(query.reconciled, |flag| sql"reconciled = $flag"),
+        sql.opt(query.starting_balance, |flag| sql"starting_balance_flag = $flag"),
+        sql.opt(query.transfer, |flag| if flag { sql"transfer_id IS NOT NULL" } else { sql"transfer_id IS NULL" }),
+        sql.opt(query.uncategorized, |flag| if flag { sql"category IS NULL" } else { sql"category IS NOT NULL" }),
+        sql.opt(query.amount, |amount| sql"amount = $amount"),
+        sql.opt(query.min_amount, |amount| sql"amount >= $amount"),
+        sql.opt(query.max_amount, |amount| sql"amount <= $amount"),
+    ])
+    let match_parts = !detail.is_empty() && query.splits == .Grouped
+    scope.push(detail)
+    (sql.where_all(scope), match_parts)
+}
+
+priv fn transaction_order(order: TransactionOrder) -> sql.Query {
+    match order {
+        .Default => sql"ORDER BY date DESC, starting_balance_flag, sort_order DESC, id",
+        .DateAsc => sql"ORDER BY date, id",
+        .DateDesc => sql"ORDER BY date DESC, id",
+        .AmountAsc => sql"ORDER BY amount, id",
+        .AmountDesc => sql"ORDER BY amount DESC, id",
+    }
+}
+
+priv fn grouped_transactions(rows: [Entry], matched: Set<str>, page: TransactionPage) -> Vec<Transaction> fails { Error } {
+    let results = Vec.new<Transaction>()
+    let parents = Map.new<str, u64>()
+    let skip = page.offset
+    for row in rows {
+        if row.is_child { continue }
+        if skip > 0 { skip -= 1; continue }
+        if page.limit is .Some(n) && results.len() >= n.to_u64() { break }
+        if row.is_parent { parents.insert(row.id.clone(), results.len()) }
+        let item = transaction(row.clone())?
+        if !matched.is_empty() && !matched.contains(row.id) { item.unmatched = .Some(true) }
+        results.push(item)
+    }
+    for row in rows {
+        if row.parent_id is .Some(parent) && parents.lookup(parent) is .Some(index) {
+            let child = transaction(row.clone())?
+            if !matched.is_empty() && !matched.contains(row.id) { child.unmatched = .Some(true) }
+            results[index].subtransactions.push(child)
+        }
+    }
+    results
+}
+
+priv fn select_transactions(query: TransactionQuery, page: TransactionPage) -> Vec<Transaction>
+    needs { sql.Db } fails { Error, sql.Error } {
+    let (filter, match_parts) = transaction_filters(query, false)?
+    let order = transaction_order(page.order)
+    if query.splits != .Grouped {
+        let limit = if page.limit is .Some(value) { value.to_i64() } else { -1i64 }
+        let rows = sql"SELECT * FROM v_transactions $filter $order LIMIT $limit OFFSET ${page.offset}".query_as<Entry>()?
+        return [transaction(row.clone())? for row in rows]
+    }
+    let matched = Set.new<str>()
+    let selection = if match_parts {
+        let ids = sql"SELECT id FROM v_transactions $filter".query_as<Id>()?
+        if ids.is_empty() { return [] }
+        for row in ids { let _ = matched.insert(row.id.clone()) }
+        sql"WHERE IFNULL(parent_id, id) IN (SELECT IFNULL(parent_id, id) FROM v_transactions $filter)"
+    } else { filter }
+    let rows = sql"SELECT * FROM v_transactions $selection $order".query_as<Entry>()?
+    grouped_transactions(rows, matched, page)?
+}
+
+pub fn Budget.query_transactions(budget: Budget, query: TransactionQuery = .{}, page: TransactionPage = .{}) -> Vec<Transaction>
+    needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error, std.sys.IoError } {
+    provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
+        let _ = cursor(budget)?
+        sql.tx(|mut tx: sql.Tx| -> Vec<Transaction> {
+            provide { sql.InTx(tx.id()) } { select_transactions(query, page)? }
+        })?
+    }
+}
+
+pub fn Budget.transaction_totals(budget: Budget, query: TransactionQuery = .{}) -> TransactionTotals
+    needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error, std.sys.IoError } {
+    let (filter, _) = transaction_filters(query, true)?
+    provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
+        let _ = cursor(budget)?
+        sql"SELECT count(*) AS count, IFNULL(sum(amount), 0) AS total FROM v_transactions $filter".query_one<TransactionTotals>()?
+    }
+}
+
+pub fn Budget.group_transactions(budget: Budget, by: TransactionGroup, query: TransactionQuery = .{}) -> Vec<TransactionBucket>
+    needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error, std.sys.IoError } {
+    let (filter, _) = transaction_filters(query, true)?
+    let field = match by {
+        .Account => sql"account",
+        .Category => sql"category",
+        .Payee => sql"payee",
+        .Month => sql"substr(date, 1, 4) || '-' || substr(date, 5, 2)",
+        .Date => sql"substr(date, 1, 4) || '-' || substr(date, 5, 2) || '-' || substr(date, 7, 2)",
+    }
+    provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
+        let _ = cursor(budget)?
+        sql"SELECT $field AS key, count(*) AS count, sum(amount) AS total
+            FROM v_transactions $filter GROUP BY $field ORDER BY key".query_as<TransactionBucket>()?
+    }
+}

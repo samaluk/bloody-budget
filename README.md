@@ -1,6 +1,6 @@
 # Bloody Budget
 
-A headless Blood library for syncing [Actual Budget](https://actualbudget.org/) data. Download an unencrypted budget once, work against a local SQLite cache and sync incremental changes. The library manages accounts, transactions, payees, categories and import rules. It uses Blood's HTTP, ZIP, protobuf, regex and SQLite packages and runs without Node, external commands or a system SQLite library.
+A headless Blood library and CLI for [Actual Budget](https://actualbudget.org/). Download an unencrypted budget once, work against a local SQLite cache and sync incremental changes. Both interfaces manage accounts, transactions, payees, categories, import rules and monthly allocations. They run without Node, external commands or a system SQLite library.
 
 ## Try it locally
 
@@ -10,6 +10,8 @@ Use [mise](https://mise.jdx.dev/) on Linux. From the repository root, run the na
 mise trust
 mise install
 mise run check
+mise run build
+.build/bloody-budget --help
 ```
 
 To see a round trip through a real server, run the isolated rehearsal from the same checkout.
@@ -19,12 +21,15 @@ cd bench
 mise trust
 mise install
 mise exec -- npm ci --ignore-scripts --no-audit --no-fund
+mise exec -- npm run test:cli
 mise exec -- npm run test:api
 mise exec -- npm test
 mise exec -- npm run test:recovery
 ```
 
 Each run starts Actual 26.12.0 on a random loopback port with a generated password and a temporary budget. The harness checks SQLite integrity and compares the cached Merkle tree with `@actual-app/crdt`. It shuts down the server and removes its temporary data on exit.
+
+`test:cli` builds the binary, previews an import, checks the saved purchase with a fresh official client and receives an edit in the next CLI process. It compares envelope and tracking budgets and typed queries with Actual, exercises edits and deletions, then drops a write receipt to verify recovery. The entire run downloads one ZIP.
 
 `test:api` imports the same purchase through Blood and `@actual-app/api` and compares the result after applying rules from both clients. Fresh official clients verify the edits, split transactions, transfers, merges, deletions and reimports. Each new Blood process reuses the original download.
 
@@ -33,6 +38,48 @@ In `npm test`, the official client creates an account, uploads the snapshot and 
 `test:recovery` withholds a successful write receipt, checks that the same timestamps survive a restart and delivers an older edit behind the saved cursor.
 
 The test commands fetch package provenance before frozen Blood commands. The native suite uses a stub HTTP service and real SQLite files. Node is only needed inside `bench/`.
+
+## Use the CLI
+
+Run `.build/bloody-budget` from this checkout or put the binary on your path. Use a throwaway server on `127.0.0.1` and synthetic data while testing. The CLI needs the server URL and one password source. All commands except `login` also need the sync ID from Actual's settings.
+
+| Flag | Environment variable | Purpose |
+| --- | --- | --- |
+| `--server` | `BLOODY_BUDGET_SERVER` | Actual server URL |
+| `--sync-id` | `BLOODY_BUDGET_SYNC_ID` | Budget sync ID |
+| `--data-dir` | `BLOODY_BUDGET_DATA_DIR` | Cache location, defaults to `$XDG_DATA_HOME/bloody-budget` or `$HOME/.local/share/bloody-budget` |
+| `--password-file` | `BLOODY_BUDGET_PASSWORD_FILE` | Private regular file with one password line, mode 0600 |
+
+Flags override their corresponding environment variables. You can also supply `BLOODY_BUDGET_PASSWORD` alone. Combining it with a password file fails. The CLI rejects symlinks, multiply linked files and group or other access. It preserves spaces and strips one final LF or CRLF. There is no password argument. Each invocation authenticates in memory.
+
+```sh
+bb=.build/bloody-budget
+"$bb" login
+"$bb" download
+"$bb" accounts --json
+"$bb" transactions --account "$ACCOUNT" --start 2026-06-01 --end 2026-06-30
+printf '%s\n' '[{"date":"2026-06-05","amount":-1234,"imported_id":"bank-1","payee_name":"CAFÉ ÑANDÚ"}]' |
+  "$bb" import --account "$ACCOUNT" --dry-run
+printf '%s\n' '{"cleared":true,"max_amount":-1}' | "$bb" query group --by month --file - --json
+"$bb" budget months
+"$bb" budget month --month "$MONTH"
+```
+
+Use the account ID from `accounts` for `ACCOUNT` and a month from `budget months` for `MONTH`. Each budget command opens the cache and syncs before it runs. Successful edits also sync afterward. If a write is saved locally and the exchange fails, run `sync` to resend the original changes. Repeating an `add` or `create` command can produce duplicates.
+
+| Command | Subcommands |
+| --- | --- |
+| `accounts` | `create`, `update`, `balance`, `close`, `reopen`, `delete` |
+| `transactions` | `add`, `update`, `delete` |
+| `payees` | `create`, `update`, `merge`, `delete` |
+| `categories` | `groups`, `create`, `update`, `delete` |
+| `rules` | `create`, `update`, `delete` |
+| `budget` | `months`, `month`, `set-amount`, `set-carryover`, `hold`, `reset-hold` |
+| `query` | `totals`, `group` |
+
+Use `--help` at any level. `import` and `transactions add` read a JSON array. Account, transaction and category updates take an ID and a JSON patch. Rule writes take a whole rule, including its ID for updates. These commands read stdin by default or a path supplied with `--file`. Queries take an optional JSON filter with `--file PATH` or `--file -` and return all matches by default.
+
+`--json` writes one result to stdout. Errors go to stderr and include `saved_locally: true` when a committed change needs another sync. Exit codes are 0 for success, 1 for operational failures and 2 for usage or input errors.
 
 ## Use the library
 
@@ -88,7 +135,7 @@ pub fn main() fails { actual.Error, sql.Error, std.sys.IoError, std.os.Errno, st
 }
 ```
 
-`download_budget` takes Actual's **sync ID**. It resolves the active file, installs the database atomically on first use and syncs before returning. Later calls with the same server, sync ID and directory reopen the cache. The session keeps the authentication token in memory. File handles and database connections close within each operation.
+`download_budget` takes Actual's **sync ID**. It resolves the active file, installs the database atomically on first use and syncs before returning. Later calls with the same server, sync ID and directory reopen the cache. Use `let (budget, opened) = session.open_budget(sync_id)?` to inspect `opened.downloaded` and `opened.sync` for that exchange. The session keeps the authentication token in memory. File handles and database connections close within each operation.
 
 `sync` reports the number of cells sent, newly received and HTTP rounds used. Writes keep their original hybrid logical timestamps until the server's Merkle tree agrees with the local log. If the trees differ, the client retries from the earliest differing time range. An interrupted write can be retried by reopening the budget. A conflicting timestamp or a changed remote file identity fails without silently replacing the cache.
 
@@ -100,9 +147,11 @@ Use integer amounts in the budget's smallest currency unit and ISO dates (`YYYY-
 | --- | --- |
 | Accounts | `get_accounts`, `create_account`, `update_account`, `close_account`, `reopen_account`, `delete_account`, `get_account_balance` |
 | Transactions | `get_transactions`, `add_transactions`, `import_transactions`, `update_transaction`, `delete_transaction` |
+| Transaction queries | `query_transactions`, `transaction_totals`, `group_transactions` |
 | Payees | `get_payees`, `create_payee`, `update_payee`, `merge_payees`, `delete_payee` |
 | Categories | `get_category_groups`, `get_categories`, `create_category`, `update_category`, `delete_category` |
 | Rules | `get_rules`, `create_rule`, `update_rule`, `delete_rule` |
+| Monthly budgets | `get_budget_months`, `get_budget_month`, `set_budget_amount`, `set_budget_carryover`, `hold_budget_for_next_month`, `reset_budget_hold` |
 
 `add_transactions` adds rows without matching and preserves the supplied payee names. `import_transactions` runs rules, reserves exact bank IDs within the account, then matches by amount within seven days, preferring the same payee. Split children and starting balances are excluded from fuzzy matching. A reconciled match stays untouched. The result lists added, updated and protected IDs and counts ignored inputs. Split children have their own IDs.
 
@@ -112,8 +161,46 @@ Patches distinguish omitted fields, `.Set(value)` and `.Clear`. For example, `bu
 
 Rules use Actual's public field names. Imports apply pre, default and post rules in specificity order. The engine supports text, regex, tag, amount, calendar and recurring date comparisons, field assignments, simple template substitutions, note edits, schedule links, exclusions and fixed, percentage or remainder splits. Spreadsheet formulas, arbitrary Handlebars helpers and moving an import to a different account through a rule are unsupported. An unsupported action encountered during import fails the batch.
 
+### Monthly budgets
+
+Choose a `YYYY-MM` month from `budget.get_budget_months()?`. The calendar uses the current UTC month and expands with transaction history and future allocations. The cache recalculates the range on each call. Clearing a future allocation can shrink it immediately.
+
+```blood
+budget.set_budget_amount(month, category_id, 40000)?
+budget.set_budget_carryover(month, category_id, true)?
+let summary = budget.get_budget_month(month)?
+let _ = budget.sync()?
+```
+
+In an envelope budget, positive balances roll forward automatically. A negative balance reduces next month's available funds unless you enable carryover for that expense category. The flag applies through the last planning month. A hold reserves at most the unallocated funds and returns `false` if none are available.
+
+Tracking budgets use separate allocations and only roll balances forward when carryover is enabled. Summary fields specific to envelopes, such as `to_budget`, are optional. Monthly JSON uses Actual's field names, including `categoryGroups` and `totalBudgeted`.
+
+### Typed transaction queries
+
+```blood
+let filter = actual.TransactionQuery {
+    account: .Some(account_id.clone()), start: .Some("2026-06-01"), end: .Some("2026-06-30"),
+    cleared: .Some(true), max_amount: .Some(-1),
+}
+let purchases = budget.query_transactions(filter, .{ order: .AmountAsc, limit: .Some(20) })?
+let totals = budget.transaction_totals(filter)?
+let categories = budget.group_transactions(.Category, filter)?
+```
+
+This is a typed subset of ActualQL for live transactions. Filters combine with AND and bind values as SQLite parameters. The default order is Actual's ledger order. Explicit date and amount sorts break ties by ID. Group by account, payee, category, month or date to get counts and sums in ascending key order. Totals use the whole filter, independent of row pagination.
+
+| `splits` | Rows | Totals |
+| --- | --- | --- |
+| `.Inline` (default) | Individual parts replace their parent | Each part once |
+| `.None` | Parents without their parts | Each parent once |
+| `.Grouped` | Whole purchases with nested parts. A match on one part includes its siblings and marks unmatched rows. | Same as inline |
+| `.All` | Parents and parts as separate rows | Includes both, so a split counts twice |
+
+Arbitrary ActualQL expressions, joins and user-supplied SQL are outside this interface.
+
 ## Scope
 
 Use synthetic loopback data while the project is experimental. The cache holds plaintext financial data. The tests cover the schema produced by Actual 26.12.0. The library adds its own cache tables and does not migrate arbitrary historical Actual schemas. Encrypted budgets are rejected. Blood's TLS implementation is experimental and unaudited.
 
-Budget allocations, typed queries, the CLI, performance benchmarks and encrypted budgets are planned separately. This library does not manage bank connections.
+Performance benchmarks and encrypted budgets are planned separately. This library does not manage bank connections.

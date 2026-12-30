@@ -16,6 +16,9 @@ priv const SAMPLE_SCHEMA: str = "CREATE TABLE messages_crdt(
     CREATE TABLE category_mapping(id TEXT PRIMARY KEY, transferId TEXT);
     CREATE TABLE category_groups(id TEXT PRIMARY KEY, name TEXT, is_income INTEGER DEFAULT 0, sort_order REAL,
         hidden INTEGER DEFAULT 0, tombstone INTEGER DEFAULT 0);
+    CREATE TABLE zero_budgets(id TEXT PRIMARY KEY, month INTEGER, category TEXT, amount INTEGER DEFAULT 0, carryover INTEGER DEFAULT 0);
+    CREATE TABLE reflect_budgets(id TEXT PRIMARY KEY, month INTEGER, category TEXT, amount INTEGER DEFAULT 0, carryover INTEGER DEFAULT 0);
+    CREATE TABLE zero_budget_months(id TEXT PRIMARY KEY, buffered INTEGER DEFAULT 0);
     CREATE TABLE preferences(id TEXT PRIMARY KEY, value TEXT);
     CREATE TABLE rules(id TEXT PRIMARY KEY, stage TEXT, conditions TEXT, actions TEXT,
         conditions_op TEXT DEFAULT 'and', tombstone INTEGER DEFAULT 0);
@@ -26,13 +29,16 @@ priv const SAMPLE_SCHEMA: str = "CREATE TABLE messages_crdt(
         isParent INTEGER DEFAULT 0, isChild INTEGER DEFAULT 0, parent_id TEXT, starting_balance_flag INTEGER DEFAULT 0,
         raw_synced_data TEXT, error TEXT);
     CREATE VIEW v_transactions_internal AS
-        SELECT t.id, t.acct AS account, t.date, t.amount, t.notes, pm.targetId AS payee, cm.transferId AS category,
+        SELECT t.id, t.acct AS account, t.date, t.amount, t.notes, pm.targetId AS payee, CASE WHEN t.isParent = 1 THEN NULL ELSE cm.transferId END AS category,
             t.financial_id AS imported_id, t.imported_description AS imported_payee, t.cleared, t.reconciled,
             t.sort_order, t.isParent AS is_parent, t.isChild AS is_child, t.parent_id, t.starting_balance_flag,
             t.transferred_id AS transfer_id, t.schedule, t.raw_synced_data, t.error, t.tombstone
         FROM transactions t LEFT JOIN payee_mapping pm ON pm.id = t.description
         LEFT JOIN category_mapping cm ON cm.id = t.category WHERE t.date IS NOT NULL AND t.acct IS NOT NULL;
-    CREATE VIEW v_transactions AS SELECT * FROM v_transactions_internal WHERE tombstone = 0;"
+    CREATE VIEW v_transactions_internal_alive AS SELECT v.* FROM v_transactions_internal v
+        LEFT JOIN transactions parent ON v.is_child = 1 AND v.parent_id = parent.id
+        WHERE v.tombstone = 0 AND (v.is_child = 0 OR parent.tombstone = 0);
+    CREATE VIEW v_transactions AS SELECT * FROM v_transactions_internal_alive;"
 
 priv fn prepare_log() needs { sql.Db } fails { sql.Error, Error } {
     sql.exec_script(SAMPLE_SCHEMA)?

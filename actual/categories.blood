@@ -28,22 +28,26 @@ priv fn categories() -> Vec<Category> needs { sql.Db } fails { sql.Error } {
         ORDER BY g.is_income, g.sort_order, g.id, c.sort_order, c.id".query_as<Category>()?
 }
 
+priv fn category_groups(hidden: Option<bool>) -> Vec<CategoryGroup> needs { sql.Db } fails { sql.Error } {
+    let groups = sql"SELECT id, name, is_income, hidden FROM category_groups WHERE tombstone = 0
+        ORDER BY is_income, sort_order, id".query_as<GroupRow>()?
+    let rows = categories()?
+    let result = Vec.new<CategoryGroup>()
+    for group in groups {
+        if hidden is .Some(value) && group.hidden != value { continue }
+        result.push(CategoryGroup {
+            id: group.id.clone(), name: group.name.clone(), is_income: group.is_income, hidden: group.hidden,
+            categories: [c.clone() for c in rows if c.group_id == group.id && (hidden.is_none() || hidden == .Some(c.hidden))],
+        })
+    }
+    result
+}
+
 pub fn Budget.get_category_groups(budget: Budget, hidden: Option<bool> = .None) -> Vec<CategoryGroup>
     needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error, std.sys.IoError } {
     provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
         let _ = cursor(budget)?
-        let groups = sql"SELECT id, name, is_income, hidden FROM category_groups WHERE tombstone = 0
-            ORDER BY is_income, sort_order, id".query_as<GroupRow>()?
-        let rows = categories()?
-        let result = Vec.new<CategoryGroup>()
-        for group in groups {
-            if hidden is .Some(value) && group.hidden != value { continue }
-            result.push(CategoryGroup {
-                id: group.id.clone(), name: group.name.clone(), is_income: group.is_income, hidden: group.hidden,
-                categories: [c.clone() for c in rows if c.group_id == group.id && (hidden.is_none() || hidden == .Some(c.hidden))],
-            })
-        }
-        result
+        category_groups(hidden)?
     }
 }
 
@@ -131,6 +135,7 @@ pub fn Budget.delete_category(budget: Budget, id: str, transfer: Option<str> = .
                 let income = sql"SELECT is_income FROM categories WHERE id = $id".scalar<bool>()?
                 if income != sql"SELECT is_income FROM categories WHERE id = $target".scalar<bool>()? { fail .InvalidField }
                 redirect(mut edits, .Category, id, target)?
+                if !income { transfer_allocations(mut edits, id, target)? }
             }
             put(mut edits, "categories", id, "tombstone", .Bool(true))
         })?

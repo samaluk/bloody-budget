@@ -1,0 +1,46 @@
+namespace budgetcli
+
+priv fn password_from_file(path: str) -> str needs { std.sys.Fs } fails { cli.Usage, std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd)?
+    if info.kind != .File || info.nlink != 1 || info.mode & 0o077 != 0 {
+        fail cli.refuse("Use a private regular password file with mode 0600")
+    }
+    let text = std.sys.Fs.read_regular_bounded_fd(fd, 65536)?.to_str()?
+    if text.ends_with("\r\n") { return text[0..text.len() - 2].clone() }
+    if text.ends_with("\n") { return text[0..text.len() - 1].clone() }
+    text
+}
+
+priv fn password(path: Option<str>) -> str
+    needs { std.sys.Fs, std.sys.Env } fails { cli.Usage, std.sys.IoError, std.Malformed } {
+    let secret = std.sys.Env.var_strict("BLOODY_BUDGET_PASSWORD")?
+    let file = path ?? std.sys.Env.var_strict("BLOODY_BUDGET_PASSWORD_FILE")? ?? ""
+    let value = if !file.is_empty() {
+        if secret.is_some() { fail cli.refuse("Choose either BLOODY_BUDGET_PASSWORD or a password file") }
+        password_from_file(file)?
+    } else {
+        let .Some(text) = secret else { fail cli.refuse("Set BLOODY_BUDGET_PASSWORD or supply --password-file") }
+        text
+    }
+    if value.is_empty() || value.contains("\r") || value.contains("\n") || value.contains("\x00") {
+        fail cli.refuse("The password must be one nonempty line")
+    }
+    value
+}
+
+priv fn data_dir(path: Option<str>) -> str needs { std.sys.Env } fails { cli.Usage } {
+    if path is .Some(dir) { return dir.clone() }
+    if std.sys.Env.var_non_empty("BLOODY_BUDGET_DATA_DIR") is .Some(dir) { return dir }
+    if std.sys.Env.var_non_empty("XDG_DATA_HOME") is .Some(dir) { return std.path.join(dir, "bloody-budget") }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) { return std.path.join(home, ".local/share/bloody-budget") }
+    fail cli.refuse("Supply --data-dir or set BLOODY_BUDGET_DATA_DIR")
+}
+
+priv fn input<T: std.Json>(path: str) -> T needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.json.Bad } {
+    let limit = 67108864u64
+    let bytes = if path == "-" { std.sys.Stdio.read_all_bytes(limit)? } else { std.sys.Fs.read_regular_bounded(path, limit)? }
+    std.json.decode_bytes<T>(bytes.view_of())?
+}

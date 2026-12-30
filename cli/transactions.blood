@@ -1,0 +1,76 @@
+namespace budgetcli
+
+@derive(cli.Command)
+priv enum TransactionAction {
+    @cli.Command(root: true, help: "Read an inclusive date range") List {
+        account: str,
+        @cli.Command(help: "First date, YYYY-MM-DD") start: str,
+        @cli.Command(help: "Last date, YYYY-MM-DD") end: str,
+    },
+    @cli.Command(help: "Add transactions without duplicate matching") Add {
+        account: str,
+        @cli.Command(default: "-", help: "JSON array file or - for stdin") file: str,
+        @cli.Command(help: "Create linked transfers") run_transfers: bool,
+    },
+    @cli.Command(help: "Apply a transaction patch") Update {
+        id: str, @cli.Command(default: "-", help: "JSON object file or - for stdin") file: str,
+    },
+    @cli.Command(help: "Delete one transaction") Delete { id: str },
+}
+
+priv fn transaction_line(row: actual.Transaction) -> str {
+    let payee = std.text.escape_term_hazards(row.imported_payee ?? row.payee ?? "")
+    let notes = std.text.escape_term_hazards(row.notes ?? "")
+    let prefix = if row.is_child { "  " } else { "" }
+    let marker = if row.unmatched == .Some(true) { " (unmatched)" } else { "" }
+    "$prefix${std.text.escape_term_hazards(row.id)}\t${row.date}\t${row.amount}\t$payee\t$notes$marker"
+}
+
+priv fn show_transactions(rows: Vec<actual.Transaction>, json: bool) -> Output {
+    if json { return Output { body: std.json.encode(rows) } }
+    let lines: Vec<str> = ["ID\tDATE\tAMOUNT\tPAYEE\tNOTES"]
+    for row in rows {
+        lines.push(transaction_line(row))
+        for child in row.subtransactions { lines.push(transaction_line(child)) }
+    }
+    Output { body: std.text.join(lines, "\n") }
+}
+
+priv fn transactions(budget: actual.Budget, action: TransactionAction, json: bool) -> Output
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { actual.Error, sql.Error, std.sys.IoError, std.os.Errno, std.json.Bad } {
+    match action {
+        .List { account, start, end } => show_transactions(budget.get_transactions(account, start, end)?, json),
+        .Add { account, file, run_transfers } => {
+            let rows = input<Vec<actual.ImportTransaction>>(file)?
+            let ids = budget.add_transactions(account, rows, run_transfers)?
+            let text = "Added ${ids.len()} transactions"
+            Output { body: if json { std.json.encode(ids) } else { text }, saved: true }
+        },
+        .Update { id, file } => {
+            budget.update_transaction(id, input<actual.TransactionPatch>(file)?)?
+            saved(json, "Transaction updated")
+        },
+        .Delete { id } => {
+            budget.delete_transaction(id)?
+            saved(json, "Transaction deleted")
+        },
+    }
+}
+
+@derive(std.Json)
+priv struct ImportReport {
+    priv dry_run: bool
+    @std.Json(flatten) priv result: actual.ImportResult
+}
+
+priv fn import_rows(budget: actual.Budget, account: str, file: str, options: actual.ImportOptions, json: bool) -> Output
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { actual.Error, sql.Error, std.sys.IoError, std.os.Errno, std.json.Bad } {
+    let rows = input<Vec<actual.ImportTransaction>>(file)?
+    let result = budget.import_transactions(account, rows, options)?
+    let verb = if options.dry_run { "Preview" } else { "Import" }
+    let text = "$verb · ${result.added.len()} added · ${result.updated.len()} updated · ${result.ignored} ignored · ${result.protected.len()} protected"
+    let body = if json { std.json.encode(ImportReport { dry_run: options.dry_run, result }) } else { text }
+    Output { body, saved: !options.dry_run }
+}

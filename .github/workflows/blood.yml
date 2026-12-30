@@ -38,13 +38,14 @@ jobs:
         run: |
           mise install
           mise exec -- npm ci --ignore-scripts --no-audit --no-fund
-      - name: Verify API mutations, incremental sync and recovery
+      - name: Verify CLI, API mutations, incremental sync and recovery
         working-directory: bench
         env:
           XDG_CACHE_HOME: ${{ runner.temp }}/oracle-cache
           BLOOD_PKG_CACHE: ${{ runner.temp }}/oracle-packages
         run: |
           mkdir -m 700 "$XDG_CACHE_HOME" "$BLOOD_PKG_CACHE"
+          mise exec -- npm run test:cli
           mise exec -- npm test
           mise exec -- npm run test:api
           mise exec -- npm run test:recovery

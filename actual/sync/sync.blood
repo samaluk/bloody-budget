@@ -1,6 +1,6 @@
 namespace actual
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub struct SyncResult {
     pub sent: u64 = 0
     pub received: u64 = 0
