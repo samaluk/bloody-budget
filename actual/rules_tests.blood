@@ -1,0 +1,159 @@
+namespace actual
+
+test "payee and category aliases in rules follow merges including deduplicated oneOf lists" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let budget = fixture(temp.path())?
+        let old = budget.create_payee("Old")?
+        let shop = budget.create_payee("Shop")?
+        let a = budget.create_category(.{ name: "Dining", group_id: "group1" })?
+        let b = budget.create_category(.{ name: "Food", group_id: "group1" })?
+        let ids: Vec<str> = [old.clone(), shop.clone()]
+        let values = std.json.Value.parse(std.json.encode(ids))?
+        let rule = budget.create_rule(.{
+            conditions: [RuleStep { field: .Some("payee"), op: "oneOf", value: values }],
+            actions: [RuleStep { op: "set", field: .Some("category"), value: .Str(a.clone()) }],
+        })?
+        budget.merge_payees(shop, [old.clone()])?
+        budget.delete_category(a, .Some(b.clone()))?
+        let projected = budget.get_rules()?[0]
+        assert projected.conditions[0].value.len() == 1 && projected.actions[0].value.as_str() == .Some(b.clone())
+        let entry = ImportTransaction { date: "2026-05-01", amount: -400, payee: .Some(old) }
+        assert budget.import_transactions("one", [entry])?.added.len() == 1
+        let row = budget.get_transactions("one", "2026-05-01", "2026-05-01")?[0]
+        assert row.payee == .Some(shop) && row.category == .Some(b)
+        assert budget.delete_rule(rule.id)? && !budget.delete_rule(rule.id)?
+    }
+}
+
+test "stage and specificity order compose regex, amount, date, tags and note actions" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let budget = fixture(temp.path())?
+        let rules = std.json.decode<Vec<Rule>>(r##"[
+            {"stage":"post","conditionsOp":"or","conditions":[{"field":"notes","op":"hasTags","value":"#food #cafe"},
+             {"field":"amount","op":"gt","value":1000}],"actions":[{"op":"prepend-notes","value":"Done "}]},
+            {"conditions":[{"field":"amount","op":"isapprox","value":1000,"options":{"outflow":true}},
+             {"field":"date","op":"isbetween","value":{"num1":"2026-05-01","num2":"2026-04-30"}}],
+             "actions":[{"op":"append-notes","value":" #cafe"}]},
+            {"conditions":[{"field":"account","op":"onBudget"}],"actions":[{"op":"append-notes","value":" #food"}]},
+            {"stage":"pre","conditions":[{"field":"imported_payee","op":"matches","value":"^shop [0-9]+$"}],
+             "actions":[{"op":"set","field":"notes","options":{"template":"{{imported_payee}} on {{date}}"}}]},
+            {"stage":"pre","conditions":[{"field":"imported_payee","op":"is","value":"IGNORE"}],
+             "actions":[{"op":"delete-transaction"}]}
+        ]"##)?
+        for rule in rules { let _ = budget.create_rule(rule)? }
+        let batch = [
+            ImportTransaction { date: "2026-05-01", amount: -1075, payee_name: .Some("SHOP 42") },
+            ImportTransaction { date: "2026-04-30", amount: -1076, payee_name: .Some("SHOP 43") },
+            ImportTransaction { date: "2026-05-02", amount: -1000, payee_name: .Some("Ignore") },
+        ]
+        let preview = budget.import_transactions("one", batch, dry_run: true)?
+        assert preview.added.len() == 2 && preview.ignored == 1
+        assert budget.get_account_balance("one")? == 0 && budget.get_payees()?.len() == 1
+        let saved = budget.import_transactions("one", batch, default_cleared: false)?
+        assert saved.added.len() == 2 && budget.get_payees()?.len() == 3
+        let rows = budget.get_transactions("one", "2026-04-30", "2026-05-02")?
+        assert !rows[0].cleared && rows[0].notes == .Some("Done Shop 42 on 2026-05-01 #food #cafe")
+        assert rows[1].notes == .Some("Shop 43 on 2026-04-30 #food")
+    }
+}
+
+test "split rules allocate fixed amounts, percentages and the rounding remainder" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let budget = fixture(temp.path())?
+        let rule = std.json.decode<Rule>(r#"{
+            "conditions":[{"field":"amount","op":"is","value":-1001}],
+            "actions":[{"op":"set-split-amount","value":-100,"options":{"method":"fixed-amount","splitIndex":1}},
+                       {"op":"set-split-amount","value":50,"options":{"method":"fixed-percent","splitIndex":2}},
+                       {"op":"set-split-amount","options":{"method":"remainder","splitIndex":3}},
+                       {"op":"set","field":"notes","value":"Rest","options":{"splitIndex":3}}]
+        }"#)?
+        let _ = budget.create_rule(rule)?
+        let ids = budget.add_transactions("one", [ImportTransaction { date: "2026-05-01", amount: -1001 }])?
+        let row = budget.get_transactions("one", "2026-05-01", "2026-05-01")?[0]
+        assert ids.len() == 4 && row.error.is_none() && row.subtransactions.len() == 3
+        assert [s.amount for s in row.subtransactions] == [-100i64, -450i64, -451i64]
+        assert row.subtransactions[2].notes == .Some("Rest")
+    }
+}
+
+test "monthly date rules respect calendar days, weekday positions and occurrence limits" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let budget = fixture(temp.path())?
+        let rules = std.json.decode<Vec<Rule>>(r#"[
+            {"conditions":[{"field":"date","op":"is","value":{"frequency":"monthly","start":"2026-01-31"}}],
+             "actions":[{"op":"set","field":"notes","value":"31st"}]},
+            {"stage":"post","conditions":[{"field":"date","op":"is","value":{"frequency":"monthly","start":"2026-01-01",
+             "patterns":[{"type":"day","value":-1}],"endMode":"after_n_occurrences","endOccurrences":3}}],
+             "actions":[{"op":"append-notes","value":"End"}]},
+            {"conditions":[{"field":"date","op":"is","value":{"frequency":"monthly","start":"2026-01-01",
+             "patterns":[{"type":"FR","value":-1}]}}],"actions":[{"op":"set","field":"notes","value":"Friday"}]}
+        ]"#)?
+        for rule in rules { let _ = budget.create_rule(rule)? }
+        let dates = ["2026-01-31", "2026-02-27", "2026-02-28", "2026-03-31", "2026-04-30", "2026-05-31"]
+        let _ = budget.add_transactions("one", [ImportTransaction { date: date.clone() } for date in dates])?
+        let rows = budget.get_transactions("one", "2026-01-01", "2026-05-31")?
+        let expected: Vec<str> = ["31st", "", "31stEnd", "End", "Friday", "31stEnd"]
+        assert [r.notes.clone() ?? "" for r in rows] == expected
+    }
+}
+
+test "malformed rule writes are rejected and imported formulas fail without a partial batch" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let budget = fixture(temp.path())?
+        let rule = std.json.decode<Rule>(r#"{
+            "conditions":[{"field":"amount","op":"contains","value":"10"}],
+            "actions":[{"op":"set","field":"notes","value":"Small"}]
+        }"#)?
+        let invalid: Option<Rule> = try budget.create_rule(rule)
+        assert invalid.is_none() && budget.get_rules()?.is_empty()
+        rule.conditions[0] = RuleStep { field: .Some("amount"), op: "is", value: std.json.Value.from_i64(10) }
+        let created = budget.create_rule(rule)?
+        let formula = r#"[{"op":"set","field":"amount","options":{"formula":"=amount*2"}}]"#
+        provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
+            let _ = sql"UPDATE rules SET actions = $formula WHERE id = ${created.id}".exec()?
+        }
+        let rejected = try {
+            let _ = budget.import_transactions("one", [
+                ImportTransaction { date: "2026-05-01", amount: 12, payee_name: .Some("Pending") },
+                ImportTransaction { date: "2026-05-02", amount: 10 },
+            ])?
+            false
+        } catch { Error.UnsupportedRule => true, _ => ? }
+        assert rejected && budget.get_account_balance("one")? == 0 && budget.get_payees()?.len() == 1
+    }
+}
+
+test "scheduled imports select their own rule and ordinary imports skip completed schedules" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let budget = fixture(temp.path())?
+        for name in ["rent", "paid", "other"] {
+            let rule = budget.create_rule(.{
+                conditions: [RuleStep { field: .Some("date"), op: "is", value: .Str(if name == "rent" { "2025" } else { "2026" }) }],
+                actions: [RuleStep { op: "append-notes", value: .Str(name.clone()) }, RuleStep { op: "link-schedule", value: .Str(name.clone()) }],
+            })?
+            let done = name == "paid"
+            provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
+                let _ = sql"INSERT INTO schedules (id,rule,completed) VALUES ($name, ${rule.id}, $done)".exec()?
+            }
+        }
+        let ids = budget.add_transactions("one", [
+            ImportTransaction { date: "2026-05-01", schedule: .Some("rent") },
+            ImportTransaction { date: "2026-05-01" },
+        ])?
+        let rows = budget.get_transactions("one", "2026-05-01", "2026-05-01")?
+        assert rows.len() == ids.len() && rows[0].notes == .Some("rent") && rows[0].schedule == .Some("rent")
+        assert rows[1].notes == .Some("other") && rows[1].schedule == .Some("other")
+    }
+}

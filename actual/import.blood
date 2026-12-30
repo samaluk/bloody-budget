@@ -1,0 +1,176 @@
+namespace actual
+
+@derive(std.Json)
+pub struct ImportOptions {
+    pub default_cleared: bool = true
+    pub dry_run: bool = false
+    pub reimport_deleted: Option<bool> = .None
+    pub payee_name_normalization: str = "title-case"
+    pub update_dates: bool = false
+    pub run_transfers: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ImportResult {
+    pub added: Vec<str> = []
+    pub updated: Vec<str> = []
+    pub ignored: u64 = 0
+    pub protected: Vec<str> = []
+}
+
+priv fn title_word(mut out: str, word: str, first: bool) {
+    match word {
+        "for" | "and" | "nor" | "but" | "or" | "yet" | "so" | "a" | "an" | "the" | "aboard" | "about" | "above" |
+        "across" | "after" | "against" | "along" | "amid" | "among" | "anti" | "around" | "as" | "at" | "before" |
+        "behind" | "below" | "beneath" | "beside" | "besides" | "between" | "beyond" | "by" | "concerning" |
+        "considering" | "despite" | "down" | "during" | "except" | "excepting" | "excluding" | "following" | "from" |
+        "in" | "inside" | "into" | "like" | "minus" | "near" | "of" | "off" | "on" | "onto" | "opposite" | "over" |
+        "past" | "per" | "plus" | "regarding" | "round" | "save" | "since" | "than" | "through" | "to" | "toward" |
+        "towards" | "under" | "underneath" | "unlike" | "until" | "up" | "upon" | "versus" | "via" | "with" |
+        "within" | "without" if !first => out.push(word),
+        "api" | "cli" | "html" | "http" | "https" | "url" | "css" | "js" | "ci" | "dns" | "jsx" | "cdn" => out.push(std.text.upper(word)),
+        "github" => out.push("GitHub"),
+        "javascript" => out.push("JavaScript"),
+        "typescript" => out.push("TypeScript"),
+        "wordpress" => out.push("WordPress"),
+        _ => {
+            let start = true
+            for c in word.chars() {
+                std.text.push_char(mut out, if start { std.text.upper_char(c) } else { c })
+                start = false
+            }
+        },
+    }
+}
+
+priv fn title_name(text: str) -> str {
+    let out = ""
+    let word = ""
+    let first = true
+    for c in std.text.lower(text).chars() {
+        if std.text.is_alphanumeric(c) || c == 39 || c == 8217 { std.text.push_char(mut word, c); continue }
+        if !word.is_empty() { title_word(mut out, word, first); first = false; word = "" }
+        if c == 46 || c == 45 || c == 58 || c == 33 || c == 63 || c == 59 || c == 34 { first = true }
+        std.text.push_char(mut out, c)
+    }
+    title_word(mut out, word, first)
+    out
+}
+
+priv fn normalize(mut book: Catalog, mut entry: ImportTransaction, title: bool)
+    needs { std.sys.Random } fails { Error, std.os.Errno } {
+    let _ = day(entry.date)?
+    let _ = checked_amount(entry.amount)?
+    entry.payee = reference(book, entry.payee, .Payee)?
+    entry.category = reference(book, entry.category, .Category)?
+    if entry.imported_id == .Some("") { entry.imported_id = .None }
+    let name = (entry.payee_name ?? "").trim()
+    if !name.is_empty() {
+        if title { name = title_name(name) }
+        if entry.payee.is_none() { entry.payee = .Some(resolve_name(mut book, name)?) }
+        if (entry.imported_payee ?? "").is_empty() { entry.imported_payee = .Some(name) }
+    }
+    if entry.imported_payee is .Some(raw) { entry.imported_payee = .Some(raw.trim()) }
+}
+
+priv fn split_error(difference: i64) -> sql.Val {
+    if difference == 0 { return .Null }
+    .Text("{\"type\":\"SplitTransactionError\",\"version\":1,\"difference\":$difference}")
+}
+
+priv fn post(mut changes: Changes, book: Catalog, id: str, input: ImportTransaction, order: i64, transfers: bool)
+    needs { sql.Db, std.sys.Random } fails { Error, sql.Error, std.os.Errno } {
+    insert_entry(mut changes, id, book.account, input, order)?
+    if transfers && book.transfers.lookup(input.payee ?? "") is .Some(target) {
+        pair_transfer(mut changes, book.account, id, target, input, order)?
+    }
+}
+
+priv fn add_parts(mut changes: Changes, book: Catalog, id: str, input: ImportTransaction, transfers: bool, mut ids: Vec<str>)
+    needs { sql.Db, std.sys.Random } fails { Error, sql.Error, std.os.Errno } {
+    put(mut changes, "transactions", id, "isParent", .Bool(true))
+    let difference = input.amount
+    for i in 0..input.subtransactions.len() {
+        let part = input.subtransactions[i]
+        difference = checked_amount(difference - checked_amount(part.amount)?)?
+        let child = std.Uuid.v4()?.text()
+        let sub = ImportTransaction { date: input.date.clone(), amount: part.amount, cleared: input.cleared,
+            reconciled: input.reconciled, category: if part.category.is_some() { reference(book, part.category, .Category)? } else { input.category.clone() },
+            payee: if part.payee.is_some() { reference(book, part.payee, .Payee)? } else { input.payee.clone() }, notes: part.notes.clone() }
+        post(mut changes, book, child, sub, -i.to_i64(), transfers)?
+        put(mut changes, "transactions", child, "isChild", .Bool(true))
+        put(mut changes, "transactions", child, "parent_id", sql.text(id))
+        ids.push(child)
+    }
+    put(mut changes, "transactions", id, "error", split_error(difference))
+}
+
+priv fn add_entry(mut changes: Changes, mut book: Catalog, move input: ImportTransaction, order: i64,
+    options: ImportOptions, mut result: ImportResult)
+    needs { sql.Db, std.sys.Random } fails { Error, sql.Error, std.os.Errno } {
+    let id = std.Uuid.v4()?.text()
+    let split = !input.subtransactions.is_empty()
+    if input.cleared.is_none() { input.cleared = .Some(options.default_cleared) }
+    use_payee(mut changes, mut book, input.payee)
+    post(mut changes, book, id, input, order, options.run_transfers && !split)?
+    result.added.push(id.clone())
+    if split { add_parts(mut changes, book, id, input, options.run_transfers, mut result.added)? }
+}
+
+priv fn reimport_deleted(account: str, setting: Option<bool>) -> bool needs { sql.Db } fails { sql.Error } {
+    if setting is .Some(value) { return value }
+    let key = "sync-reimport-deleted-$account"
+    (sql"SELECT value FROM preferences WHERE id = $key".scalar_opt<str>()? ?? "true") == "true"
+}
+
+priv fn import_batch(budget: Budget, account: str, rows: [ImportTransaction], options: ImportOptions, match_existing: bool) -> ImportResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError, std.os.Errno } {
+    if options.payee_name_normalization != "title-case" && options.payee_name_normalization != "original" { fail .InvalidField }
+    provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
+        mutate(budget, |mut changes: Changes| -> ImportResult {
+            let book = catalog(account)?
+            let rules = ranked_rules(book)?
+            let seen = Set.new<str>()
+            let batch = Vec.new<Incoming>()
+            let result = ImportResult {}
+            for input in rows {
+                let entry = input.clone()
+                normalize(mut book, mut entry, options.payee_name_normalization == "title-case")?
+                if !run_rules(mut entry, mut book, rules)? { result.ignored += 1; continue }
+                if entry.schedule is .Some(id) && !rules.schedules.contains(id) { require_row("schedules", id)? }
+                if match_existing && entry.imported_id is .Some(key) && !seen.insert(key.clone()) {
+                    result.ignored += 1
+                    continue
+                }
+                batch.push(Incoming { entry })
+            }
+            let existing = Vec.new<Entry>()
+            if match_existing && !batch.is_empty() {
+                existing = sql"SELECT * FROM v_transactions_internal WHERE account = $account ORDER BY id".query_as<Entry>()?
+                match_rows(mut batch, existing, reimport_deleted(account, options.reimport_deleted)?)?
+            }
+            let now = std.sys.Clock.wall().ns / 1_000_000
+            for item in batch {
+                if item.matched is .Some(index) {
+                    reconcile(mut changes, mut book, existing[index], item.entry, options, mut result)?
+                } else {
+                    let order = now - result.added.len().to_i64() * 1024
+                    add_entry(mut changes, mut book, item.entry.clone(), order, options, mut result)?
+                }
+            }
+            if options.dry_run { changes.cells.clear() }
+            result
+        })?
+    }
+}
+
+pub fn Budget.import_transactions(budget: Budget, account: str, rows: [ImportTransaction], options: ImportOptions = .{}) -> ImportResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError, std.os.Errno } {
+    import_batch(budget, account, rows, options, true)?
+}
+
+pub fn Budget.add_transactions(budget: Budget, account: str, rows: [ImportTransaction], run_transfers: bool = false) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError, std.os.Errno } {
+    let options = ImportOptions { payee_name_normalization: "original", run_transfers }
+    import_batch(budget, account, rows, options, false)?.added
+}

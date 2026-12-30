@@ -1,0 +1,80 @@
+namespace actual
+
+test "imports reserve exact IDs before fuzzy matches and never rewrite a reconciled entry" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let budget = fixture(temp.path())?
+        let original = ImportTransaction { date: "2026-05-01", amount: -500, imported_id: .Some("id"), notes: .Some("Manual") }
+        let locked = ImportTransaction { date: "2026-05-01", amount: 600, imported_id: .Some("lock"), reconciled: true }
+        let ids = budget.add_transactions("one", [original, locked])?
+        let batch = [
+            ImportTransaction { date: "2026-05-01", amount: -500 },
+            ImportTransaction { date: "2026-05-12", amount: -501, imported_id: .Some("id"),
+                notes: .Some("Bank"), imported_payee: .Some("BANK") },
+            ImportTransaction { date: "2026-05-01", amount: -500, imported_id: .Some("id") },
+            ImportTransaction { date: "2026-05-01", amount: -500, imported_id: .Some("lock"), notes: .Some("Bank") },
+        ]
+        let result = budget.import_transactions("one", batch)?
+        assert result.added.len() == 1 && result.updated == [ids[0].clone()] && result.ignored == 2
+        assert result.protected == [ids[1].clone()]
+        let fuzzy = budget.import_transactions("one", [ImportTransaction { date: "2026-05-01", amount: 600, notes: .Some("Bank") }])?
+        assert fuzzy.protected == result.protected && fuzzy.ignored == 1
+        let rows = budget.get_transactions("one", "2026-05-01", "2026-05-31")?
+        assert rows.len() == 3
+        for row in rows {
+            if row.id == ids[0] { assert row.amount == -500 && row.notes == .Some("Manual") && row.imported_payee == .Some("BANK") }
+            if row.id == ids[1] { assert row.notes.is_none() && row.reconciled }
+        }
+        let other = budget.create_account(.{ name: "Elsewhere" })?
+        assert budget.import_transactions(other, batch)?.added.len() == 3
+    }
+}
+
+test "fuzzy matching prefers the same payee first and uses each manual entry once within seven days" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let budget = fixture(temp.path())?
+        let ids = budget.add_transactions("one", [
+            ImportTransaction { date: "2024-02-24", amount: -750, payee_name: .Some("Mercado"), cleared: .Some(false) },
+            ImportTransaction { date: "2024-03-01", amount: -750, notes: .Some("Handwritten") },
+            ImportTransaction { date: "2024-02-23", amount: -750, payee_name: .Some("Too Early") },
+        ])?
+        let batch = [
+            ImportTransaction { date: "2024-03-02", amount: -750, imported_id: .Some("A"), payee_name: .Some("Different") },
+            ImportTransaction { date: "2024-03-02", amount: -750, imported_id: .Some("B"), payee_name: .Some("MERCADO"), cleared: .Some(true) },
+            ImportTransaction { date: "2024-03-02", amount: -750, imported_id: .Some("C"), payee_name: .Some("mercado") },
+        ]
+        let result = budget.import_transactions("one", batch, update_dates: true)?
+        assert result.updated == [ids[1].clone(), ids[0].clone()] && result.added.len() == 1
+        let rows = budget.get_transactions("one", "2024-03-02", "2024-03-02")?
+        assert rows.len() == 3 && budget.get_payees()?.len() == 4
+        for row in rows {
+            if row.id == ids[0] { assert row.imported_id == .Some("B") && row.cleared }
+            if row.id == ids[1] { assert row.imported_id == .Some("A") && row.notes == .Some("Handwritten") }
+        }
+        assert budget.import_transactions("one", batch)? == ImportResult { ignored: 3 }
+        let extra = ImportTransaction { date: "2024-03-02", amount: -750, imported_id: .Some("D") }
+        assert budget.import_transactions("one", [extra])?.added.len() == 1
+    }
+}
+
+test "starting balances and split children cannot absorb a bank transaction" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let budget = fixture(temp.path())?
+        let account = budget.create_account(.{ name: "Test", initial_balance: 200 })?
+        let ids = budget.add_transactions(account, [ImportTransaction { date: today(), amount: -500,
+            subtransactions: [Split { amount: -200 }, Split { amount: -300 }] }])?
+        let result = budget.import_transactions(account, [
+            ImportTransaction { date: today(), amount: 200, imported_id: .Some("deposit") },
+            ImportTransaction { date: today(), amount: -200, imported_id: .Some("payment") },
+        ])?
+        assert result.added.len() == 2 && result.updated.is_empty() && ids.len() == 3
+        assert budget.get_account_balance(account)? == -300
+        let rows = budget.get_transactions(account, today(), today())?
+        assert rows.len() == 4 && rows[3].starting_balance_flag
+    }
+}

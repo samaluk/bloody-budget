@@ -22,6 +22,8 @@ pub enum Error {
     InvalidField,
     DuplicateName,
     InvalidDate,
+    InvalidRule,
+    UnsupportedRule,
     ProtectedTransfer,
     BalanceRemaining,
     InvalidAmount,

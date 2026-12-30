@@ -1,0 +1,189 @@
+namespace actual
+
+priv fn string_value(value: std.json.Value) -> Option<str> fails { Error } {
+    if value.is_null() { return .None }
+    .Some(rule_text(value)?)
+}
+
+priv fn template_value(text: str, entry: ImportTransaction, book: Catalog) -> str
+    needs { std.sys.Clock } fails { Error } {
+    let sections = text.split("{{")
+    let result = sections[0].clone()
+    for i in 1..sections.len() {
+        let key = sections[i].split("}}")
+        if key.len() != 2 { fail .UnsupportedRule }
+        match key[0].trim() {
+            "notes" => result.push(entry.notes ?? ""),
+            "imported_payee" => result.push(entry.imported_payee ?? ""),
+            "payee_name" => result.push(book.payee_names.lookup(entry.payee ?? "") ?? ""),
+            "date" => result.push(entry.date),
+            "today" => result.push(today()),
+            "amount" => result.push("${entry.amount}"),
+            _ => fail .UnsupportedRule,
+        }
+        result.push(key[1])
+    }
+    result
+}
+
+priv fn set_field(mut entry: ImportTransaction, mut book: Catalog, action: RuleStep)
+    needs { std.sys.Clock, std.sys.Random } fails { Error, std.os.Errno } {
+    let .Some(field) = action.field else { fail .InvalidRule }
+    let value = action.value.clone()
+    if option(action, "template").as_str() is .Some(text) {
+        let rendered = template_value(text, entry, book)?
+        value = match field {
+            "cleared" | "reconciled" => .Bool(rendered == "true"),
+            "amount" => {
+                let number: Option<i64> = try std.num.parse_i64(rendered)
+                let .Some(amount) = number else { fail .InvalidRule }
+                std.json.Value.from_i64(amount)
+            },
+            _ => .Str(rendered.clone()),
+        }
+    }
+    match field {
+        "payee" => entry.payee = reference(book, string_value(value)?, .Payee)?,
+        "payee_name" => {
+            let name = string_value(value)? ?? ""
+            entry.payee = if name.trim().is_empty() { .None } else { .Some(resolve_name(mut book, name)?) }
+        },
+        "category" => entry.category = reference(book, string_value(value)?, .Category)?,
+        "notes" => entry.notes = string_value(value)?,
+        "imported_payee" => entry.imported_payee = string_value(value)?,
+        "amount" => entry.amount = rule_number(value, false)?,
+        "date" => { entry.date = rule_text(value)?; let _ = day(entry.date)? },
+        "cleared" | "reconciled" => {
+            let .Some(flag) = value.as_bool() else { fail .InvalidRule }
+            if field == "cleared" { entry.cleared = .Some(flag) } else { entry.reconciled = flag }
+        },
+        _ => fail .UnsupportedRule,
+    }
+}
+
+priv fn split_index(action: RuleStep) -> u64 fails { Error } {
+    let raw = option(action, "splitIndex")
+    if raw.is_null() { return 0 }
+    let .Some(index) = raw.as_u64() else { fail .InvalidRule }
+    index
+}
+
+priv fn split_actions(mut entry: ImportTransaction, book: Catalog, actions: [RuleStep], count: u64) fails { Error } {
+    if count > actions.len() { fail .InvalidRule }
+    let splits = Vec.filled<Split>(count, Split { amount: 0 })
+    let remainder = Vec.new<u64>()
+    let percentages = Vec.new<(u64, f64)>()
+    let assigned = Set.new<u64>()
+    let left = entry.amount
+    for action in actions {
+        let index = split_index(action)?
+        if index == 0 { continue }
+        let i = index - 1
+        if action.op == "set-split-amount" {
+            if !assigned.insert(i) { fail .InvalidRule }
+            match rule_text(option(action, "method"))? {
+                "fixed-amount" => {
+                    splits[i].amount = rule_number(action.value, false)?
+                    left = checked_amount(left - splits[i].amount)?
+                },
+                "remainder" => remainder.push(i),
+                "fixed-percent" => {
+                    let .Some(percent) = action.value.as_f64() else { fail .InvalidRule }
+                    if percent < 0.0 || percent > 100.0 { fail .InvalidRule }
+                    percentages.push((i, percent))
+                },
+                _ => fail .UnsupportedRule,
+            }
+        } else if action.op == "set" {
+            match action.field {
+                .Some("category") => splits[i].category = reference(book, string_value(action.value)?, .Category)?,
+                .Some("payee") => splits[i].payee = reference(book, string_value(action.value)?, .Payee)?,
+                .Some("notes") => splits[i].notes = string_value(action.value)?,
+                _ => fail .UnsupportedRule,
+            }
+        } else { fail .UnsupportedRule }
+    }
+    if assigned.len() != count { fail .InvalidRule }
+    let basis = left
+    for (i, percent) in percentages {
+        splits[i].amount = (basis.to_f64() * percent / 100.0 + 0.5).floor().to_i64()
+        left = checked_amount(left - splits[i].amount)?
+    }
+    if !remainder.is_empty() {
+        remainder.sort()
+        let share = (left.to_f64() / remainder.len().to_f64() + 0.5).floor().to_i64()
+        for i in remainder { splits[i].amount = share; left -= share }
+        splits[remainder[remainder.len() - 1]].amount += left
+    }
+    entry.subtransactions = splits
+}
+
+priv fn run_rules(mut entry: ImportTransaction, mut book: Catalog, rules: RuleSet) -> bool
+    needs { std.sys.Clock, std.sys.Random } fails { Error, std.os.Errno } {
+    let attached = rules.schedules.lookup(entry.schedule ?? "")
+    for rule in rules.ordered {
+        if attached is .Some(id) && rules.linked.contains(rule.id) {
+            if id != rule.id { continue }
+        } else if rules.completed.contains(rule.id) || !matches_rule(rule, entry, book, rules)? { continue }
+        let count = 0u64
+        for action in rule.actions {
+            if !option(action, "formula").is_null() { fail .UnsupportedRule }
+            let index = split_index(action)?
+            if index != 0 { count = std.num.max(count, index); continue }
+            match action.op {
+                "delete-transaction" => return false,
+                "set" => set_field(mut entry, mut book, action)?,
+                "append-notes" | "prepend-notes" => {
+                    let text = rule_text(action.value)?
+                    let current = entry.notes.clone() ?? ""
+                    entry.notes = .Some(if action.op == "append-notes" { "$current$text" } else { "$text$current" })
+                },
+                "link-schedule" => entry.schedule = .Some(rule_text(action.value)?),
+                _ => fail .UnsupportedRule,
+            }
+        }
+        if count != 0 { split_actions(mut entry, book, rule.actions, count)? }
+    }
+    true
+}
+
+priv fn validate_actions(actions: [RuleStep]) fails { Error } {
+    let assigned = Set.new<u64>()
+    let count = 0u64
+    for action in actions {
+        if !option(action, "formula").is_null() { fail .UnsupportedRule }
+        let index = split_index(action)?
+        count = std.num.max(count, index)
+        match action.op {
+            "set-split-amount" => {
+                if index == 0 || !assigned.insert(index) { fail .InvalidRule }
+                match rule_text(option(action, "method"))? {
+                    "fixed-amount" => { let _ = rule_number(action.value, false)? },
+                    "fixed-percent" => {
+                        let percent = action.value.as_f64() ?? -1.0
+                        if percent < 0.0 || percent > 100.0 { fail .InvalidRule }
+                    },
+                    "remainder" => {},
+                    _ => fail .UnsupportedRule,
+                }
+            },
+            "set" => {
+                let .Some(field) = action.field else { fail .InvalidRule }
+                if index != 0 && field != "payee" && field != "category" && field != "notes" { fail .UnsupportedRule }
+                let template = option(action, "template")
+                if !template.is_null() && (!template.is_str() || index != 0) { fail .UnsupportedRule }
+                match field {
+                    "notes" | "imported_payee" | "payee" | "category" | "payee_name" => { let _ = string_value(action.value)? },
+                    "amount" => { if template.is_null() { let _ = rule_number(action.value, false)? } },
+                    "date" => { if template.is_null() { let _ = day(rule_text(action.value)?)? } },
+                    "cleared" | "reconciled" => { if template.is_null() && !action.value.is_bool() { fail .InvalidRule } },
+                    _ => fail .UnsupportedRule,
+                }
+            },
+            "append-notes" | "prepend-notes" | "link-schedule" if index == 0 => { let _ = rule_text(action.value)? },
+            "delete-transaction" if index == 0 => {},
+            _ => fail .InvalidRule,
+        }
+    }
+    if assigned.len() != count { fail .InvalidRule }
+}
