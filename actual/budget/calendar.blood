@@ -1,0 +1,69 @@
+namespace actual
+
+@derive(Copy)
+priv struct BudgetRange {
+    priv first: i64
+    priv end: i64
+    priv tracking: bool
+}
+
+priv fn month_index(key: i64) -> i64 fails { Error } {
+    if key < 100001 || key > 999912 || key % 100 < 1 || key % 100 > 12 { fail .InvalidDate }
+    key / 100 * 12 + key % 100 - 1
+}
+
+priv fn parse_month(month: str) -> i64 fails { Error } {
+    month_index(date_repr("$month-01")? / 100)?
+}
+
+priv fn month_key(index: i64) -> i64 {
+    index / 12 * 100 + index % 12 + 1
+}
+
+priv fn month_name(index: i64) -> str {
+    let key = month_key(index)
+    let year = key / 100
+    let month = key % 100
+    if month < 10 { "$year-0$month" } else { "$year-$month" }
+}
+
+priv fn tracking_budget() -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT value FROM preferences WHERE id = 'budgetType'".scalar_opt<str>()? == .Some("tracking")
+}
+
+priv fn budget_table(tracking: bool) -> str {
+    if tracking { "reflect_budgets" } else { "zero_budgets" }
+}
+
+priv fn budget_range() -> BudgetRange needs { sql.Db, std.sys.Clock } fails { sql.Error, Error } {
+    let tracking = tracking_budget()?
+    let table = sql.ident(budget_table(tracking))
+    let now = month_index(date_repr(today())? / 100)?
+    let earliest = sql"SELECT min(date) FROM transactions WHERE isChild = 0 AND date IS NOT NULL".scalar_opt<i64>()?
+    let start = if earliest is .Some(date) { std.num.min(now, month_index(date / 100)?) } else { now }
+    let latest = sql"SELECT max(b.month) FROM $table b JOIN categories c ON c.id = b.category
+        WHERE c.tombstone = 0 AND b.amount != 0".scalar_opt<i64>()?
+    let planned = if latest is .Some(key) { month_index(key)? + 3 } else { now }
+    BudgetRange { first: std.num.max(12000, start - 3), end: std.num.clamp(planned, now + 12, now + 60), tracking }
+}
+
+priv fn require_month(month: str, bounds: BudgetRange) -> i64 fails { Error } {
+    let index = parse_month(month)?
+    if index < bounds.first || index >= bounds.end { fail .InvalidDate }
+    index
+}
+
+pub fn Budget.get_budget_months(budget: Budget) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error, std.sys.IoError } {
+    provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
+        let _ = cursor(budget)?
+        let bounds = budget_range()?
+        let months = Vec.new<str>()
+        let index = bounds.first
+        while index < bounds.end {
+            months.push(month_name(index))
+            index += 1
+        }
+        months
+    }
+}

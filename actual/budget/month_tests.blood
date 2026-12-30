@@ -1,0 +1,172 @@
+namespace actual
+
+test "budget month bounds follow transactions and only live nonzero allocations extend planning" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let budget = fixture(temp.path())?
+        let months = budget.get_budget_months()?
+        assert months.len() == 15 && months[3] == today()[0..7]
+        let now = parse_month(months[3])?
+        let category = budget.create_category(.{ name: "Food", group_id: "group1" })?
+        let far = month_name(now + 24)
+        budget.set_budget_amount(far, category, 100)?
+        let extended = budget.get_budget_months()?
+        assert extended.len() == 30 && extended[29] == month_name(now + 26)
+        budget.set_budget_amount(far, category, 0)?
+        assert budget.get_budget_months()? == months
+        budget.set_budget_amount(month_name(now + 70), category, 10)?
+        assert budget.get_budget_months()?.len() == 63
+        budget.delete_category(category)?
+        assert budget.get_budget_months()? == months
+        let _ = budget.add_transactions("one", [ImportTransaction { date: "${month_name(now - 9)}-10", amount: -1 }])?
+        assert budget.get_budget_months()?[0] == month_name(now - 12)
+        for invalid in ["2026-1", "2026-13", "2026-00", "2026-01-01", month_name(now + 12)] {
+            let rejected = try { let _ = budget.get_budget_month(invalid)?; false } catch { Error.InvalidDate => true, _ => ? }
+            assert rejected
+        }
+    }
+}
+
+test "budget totals roll balances and overspending independently and count only the live split parts" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let budget = fixture(temp.path())?
+        let months = budget.get_budget_months()?
+        let month = months[3]
+        let date = "$month-03"
+        let pay = budget.create_category(.{ name: "Salary", group_id: "group2", is_income: true })?
+        let food = budget.create_category(.{ name: "Groceries", group_id: "group1" })?
+        let fuel = budget.create_category(.{ name: "Fuel", group_id: "group1", hidden: true })?
+        let off = budget.create_account(.{ name: "Tracking", offbudget: true })?
+        let _ = budget.add_transactions(off, [ImportTransaction { date: date.clone(), amount: -50, category: .Some(food.clone()) }])?
+        let entries: Vec<ImportTransaction> = [
+            .{ date: date.clone(), amount: 3000, category: .Some(pay.clone()) },
+            .{ date: date.clone(), amount: -1000, category: .Some(food.clone()), subtransactions: [
+                .{ amount: -700, category: .Some(food.clone()) }, .{ amount: -300, category: .Some(fuel.clone()) },
+            ] },
+            .{ date: date.clone(), amount: -25, category: .Some(fuel.clone()) },
+            .{ date: date.clone(), amount: -30 },
+        ]
+        let ids = budget.add_transactions("one", entries)?
+        budget.delete_transaction(ids[4])?
+        budget.set_budget_amount(month, food, 500)?
+        budget.set_budget_amount(month, fuel, 400)?
+        let current = budget.get_budget_month(month)?
+        assert current.income_available == .Some(3000) && current.total_income == 3000 && current.total_spent == -1000
+        assert current.total_budgeted == -900 && current.to_budget == .Some(2100) && current.total_balance == -100
+        assert current.category_groups[0].totals == BudgetTotals { budgeted: .Some(900), balance: .Some(-100), spent: .Some(-1000) }
+        assert current.category_groups[1].totals == BudgetTotals { received: .Some(3000) }
+        let next = budget.get_budget_month(months[4])?
+        assert next.from_last_month == .Some(2100) && next.last_month_overspent == .Some(-200) && next.to_budget == .Some(1900)
+        assert next.total_balance == 100
+        budget.set_budget_carryover(month, food, true)?
+        let carried = budget.get_budget_month(months[4])?
+        assert carried.last_month_overspent == .Some(0) && carried.to_budget == .Some(2100) && carried.total_balance == -100
+        budget.set_budget_carryover(months[4], food, false)?
+        assert budget.get_budget_month(months[5])?.last_month_overspent == .Some(-200)
+        assert budget.get_budget_month(months[6])?.from_last_month == .Some(1900)
+        assert budget.hold_budget_for_next_month(month, 1000)?
+        assert budget.hold_budget_for_next_month(month, 2000)?
+        assert !budget.hold_budget_for_next_month(month, 1)?
+        let held = budget.get_budget_month(month)?
+        assert held.for_next_month == .Some(2100) && held.to_budget == .Some(0)
+        assert budget.get_budget_month(months[4])?.from_last_month == .Some(2100)
+        budget.reset_budget_hold(month)?
+        assert budget.get_budget_month(month)?.to_budget == .Some(2100)
+        let json = std.json.Value.parse(std.json.encode(current))?
+        assert json.get("totalBudgeted")?.as_i64() == .Some(-900)
+        let groups = json.get("categoryGroups")?
+        assert groups.at(0)?.get("spent")?.as_i64() == .Some(-1000)
+        assert groups.at(1)?.get_view("budgeted").is_none()
+        assert groups.at(0)?.get("categories")?.at(0)?.get("carryover")?.as_bool() == .Some(false)
+    }
+}
+
+test "budget allocations preserve old row IDs, reject invalid writes and set the inclusive carryover horizon" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let budget = fixture(temp.path())?
+        let expense = budget.create_category(.{ name: "Fuel", group_id: "group1" })?
+        let income = budget.create_category(.{ name: "Pay", group_id: "group2", is_income: true })?
+        let month = budget.get_budget_months()?[3]
+        let key = month_key(parse_month(month)?)
+        provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
+            let _ = sql"INSERT INTO zero_budgets (id, category, month) VALUES ('legacy', $expense, $key)".exec()?
+        }
+        budget.set_budget_amount(month, expense, -20)?
+        budget.set_budget_carryover(month, expense, true)?
+        let bad = try { budget.set_budget_carryover(month, income, true)?; false } catch { Error.InvalidField => true, _ => ? }
+        let missing = try { budget.set_budget_amount(month, "gone", 3)?; false } catch { Error.NotFound => true, _ => ? }
+        let huge = try { budget.set_budget_amount(month, expense, 2_251_799_813_685_248)?; false } catch { Error.InvalidAmount => true, _ => ? }
+        let hold = try { budget.hold_budget_for_next_month(month, 0)? } catch { Error.InvalidAmount => true, _ => ? }
+        assert bad && missing && huge && hold
+        provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
+            assert sql"SELECT count(*) FROM zero_budgets WHERE carryover = 1".scalar<i64>()? == 13
+            assert sql"SELECT amount FROM zero_budgets WHERE id = 'legacy'".scalar<i64>()? == -20
+            assert sql"SELECT count(*) FROM messages_crdt WHERE dataset = 'zero_budgets' AND row = 'legacy'".scalar<i64>()? == 2
+        }
+    }
+}
+
+test "tracking budgets keep separate allocations, exclude hidden categories and roll only flagged balances" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let budget = fixture(temp.path())?
+        let months = budget.get_budget_months()?
+        let month = months[3]
+        let food = budget.create_category(.{ name: "Food", group_id: "group1" })?
+        let extra = budget.create_category(.{ name: "Other", group_id: "group1", hidden: true })?
+        let pay = budget.create_category(.{ name: "Pay", group_id: "group2", is_income: true })?
+        budget.set_budget_amount(month, food, 1000)?
+        provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
+            let _ = sql"INSERT INTO preferences(id, value) VALUES ('budgetType', 'tracking')".exec()?
+        }
+        budget.set_budget_amount(month, pay, 2500)?
+        budget.set_budget_amount(month, extra, 50)?
+        budget.set_budget_amount(month, food, 300)?
+        let entries: Vec<ImportTransaction> = [
+            .{ date: "$month-01", amount: 2100, category: .Some(pay) },
+            .{ date: "$month-02", amount: -200, category: .Some(food.clone()) },
+            .{ date: "$month-03", amount: -25, category: .Some(extra) },
+        ]
+        let _ = budget.add_transactions("one", entries)?
+        let current = budget.get_budget_month(month)?
+        assert current.total_budgeted == 300 && current.total_spent == -200 && current.total_balance == 100
+        assert current.to_budget.is_none() && current.total_income == 2100 && current.income_available.is_none()
+        assert current.category_groups[1].totals.balance == .Some(400)
+        assert budget.get_budget_month(months[4])?.total_balance == 0
+        budget.set_budget_carryover(month, food, true)?
+        assert budget.get_budget_month(months[4])?.total_balance == 100
+        provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
+            assert sql"SELECT amount FROM zero_budgets WHERE category = $food".scalar<i64>()? == 1000
+        }
+    }
+}
+
+test "category transfers preserve spending and allocations across months in one change" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let budget = fixture(temp.path())?
+        let source = budget.create_category(.{ name: "Fuel", group_id: "group1" })?
+        let target = budget.create_category(.{ name: "Travel", group_id: "group1" })?
+        let months = budget.get_budget_months()?
+        let month = months[3]
+        let _ = budget.add_transactions("one", [ImportTransaction {
+            date: "$month-12", amount: -15, category: .Some(source.clone()),
+        }])?
+        budget.set_budget_amount(month, source, 75)?
+        budget.set_budget_amount(month, target, 25)?
+        budget.set_budget_amount(months[4], source, 60)?
+        budget.delete_category(source, .Some(target.clone()))?
+        let current = budget.get_budget_month(month)?
+        let group = current.category_groups[0]
+        assert group.categories.len() == 1 && group.categories[0].id == target
+        assert group.categories[0].totals == BudgetTotals { budgeted: .Some(100), spent: .Some(-15), balance: .Some(85) }
+        assert budget.get_budget_month(months[4])?.total_balance == 145
+    }
+}

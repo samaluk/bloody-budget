@@ -1,6 +1,6 @@
 # Bloody Budget
 
-A headless Blood library for syncing [Actual Budget](https://actualbudget.org/) data. Download an unencrypted budget once, work against a local SQLite cache and sync incremental changes. The library manages accounts, transactions, payees, categories and import rules. It uses Blood's HTTP, ZIP, protobuf, regex and SQLite packages and runs without Node, external commands or a system SQLite library.
+A headless Blood library for syncing [Actual Budget](https://actualbudget.org/) data. Download an unencrypted budget once, work against a local SQLite cache and sync incremental changes. The library manages accounts, transactions, payees, categories, import rules and monthly allocations. It uses Blood's HTTP, ZIP, protobuf, regex and SQLite packages and runs without Node, external commands or a system SQLite library.
 
 ## Try it locally
 
@@ -103,6 +103,7 @@ Use integer amounts in the budget's smallest currency unit and ISO dates (`YYYY-
 | Payees | `get_payees`, `create_payee`, `update_payee`, `merge_payees`, `delete_payee` |
 | Categories | `get_category_groups`, `get_categories`, `create_category`, `update_category`, `delete_category` |
 | Rules | `get_rules`, `create_rule`, `update_rule`, `delete_rule` |
+| Monthly budgets | `get_budget_months`, `get_budget_month`, `set_budget_amount`, `set_budget_carryover`, `hold_budget_for_next_month`, `reset_budget_hold` |
 
 `add_transactions` adds rows without matching and preserves the supplied payee names. `import_transactions` runs rules, reserves exact bank IDs within the account, then matches by amount within seven days, preferring the same payee. Split children and starting balances are excluded from fuzzy matching. A reconciled match stays untouched. The result lists added, updated and protected IDs and counts ignored inputs. Split children have their own IDs.
 
@@ -112,8 +113,23 @@ Patches distinguish omitted fields, `.Set(value)` and `.Clear`. For example, `bu
 
 Rules use Actual's public field names. Imports apply pre, default and post rules in specificity order. The engine supports text, regex, tag, amount, calendar and recurring date comparisons, field assignments, simple template substitutions, note edits, schedule links, exclusions and fixed, percentage or remainder splits. Spreadsheet formulas, arbitrary Handlebars helpers and moving an import to a different account through a rule are unsupported. An unsupported action encountered during import fails the batch.
 
+### Monthly budgets
+
+Choose a `YYYY-MM` month from `budget.get_budget_months()?`. The calendar uses the current UTC month and expands with transaction history and future allocations. The cache recalculates the range on each call. Clearing a future allocation can shrink it immediately.
+
+```blood
+budget.set_budget_amount(month, category_id, 40000)?
+budget.set_budget_carryover(month, category_id, true)?
+let summary = budget.get_budget_month(month)?
+let _ = budget.sync()?
+```
+
+In an envelope budget, positive balances roll forward automatically. A negative balance reduces next month's available funds unless you enable carryover for that expense category. The flag applies through the last planning month. A hold reserves at most the unallocated funds and returns `false` if none are available.
+
+Tracking budgets use separate allocations and only roll balances forward when carryover is enabled. Summary fields specific to envelopes, such as `to_budget`, are optional. Monthly JSON uses Actual's field names, including `categoryGroups` and `totalBudgeted`.
+
 ## Scope
 
 Use synthetic loopback data while the project is experimental. The cache holds plaintext financial data. The tests cover the schema produced by Actual 26.12.0. The library adds its own cache tables and does not migrate arbitrary historical Actual schemas. Encrypted budgets are rejected. Blood's TLS implementation is experimental and unaudited.
 
-Budget allocations, typed queries, the CLI, performance benchmarks and encrypted budgets are planned separately. This library does not manage bank connections.
+Typed queries, the CLI, performance benchmarks and encrypted budgets are planned separately. This library does not manage bank connections.
