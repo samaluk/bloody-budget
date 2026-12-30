@@ -1,0 +1,72 @@
+namespace budgetcli
+
+@derive(Copy, Eq, cli.Value)
+priv enum Switch { On, Off }
+
+@derive(cli.Command)
+priv enum BudgetAction {
+    @cli.Command(help: "List available months") Months,
+    @cli.Command(help: "Show the monthly summary and category balances") Month { month: str },
+    @cli.Command(help: "Allocate an integer amount in minor units") SetAmount { month: str, category: str, amount: i64 },
+    @cli.Command(help: "Set carryover from this month onward") SetCarryover {
+        month: str, category: str,
+        value: Switch,
+    },
+    @cli.Command(help: "Reserve part of the available funds for next month") Hold { month: str, amount: i64 },
+    @cli.Command(help: "Release the hold for next month") ResetHold { month: str },
+}
+
+priv fn show_month(summary: actual.BudgetMonth) -> str {
+    let lines: Vec<str> = [
+        "${summary.month} · income ${summary.total_income} · spent ${summary.total_spent} · balance ${summary.total_balance}",
+        "Budgeted ${summary.total_budgeted}",
+    ]
+    if summary.to_budget is .Some(remaining) {
+        lines.push("Available ${summary.income_available ?? 0} · held ${summary.for_next_month ?? 0} · to budget $remaining")
+    }
+    lines.push("CATEGORY\tBUDGETED\tACTIVITY\tBALANCE\tCARRYOVER")
+    for group in summary.category_groups {
+        lines.push(std.text.escape_term_hazards(group.name))
+        for category in group.categories {
+            let values = category.totals
+            let amount = values.spent ?? values.received ?? 0
+            let planned = if values.budgeted is .Some(n) { "$n" } else { "-" }
+            let left = if values.balance is .Some(n) { "$n" } else { "-" }
+            let carry = if category.carryover is .Some(flag) { "$flag" } else { "-" }
+            lines.push("  ${std.text.escape_term_hazards(category.name)}\t$planned\t$amount\t$left\t$carry")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn budgets(budget: actual.Budget, action: BudgetAction, json: bool) -> Output
+    needs { std.sys.Fs, std.sys.Clock } fails { actual.Error, sql.Error, std.sys.IoError } {
+    match action {
+        .Months => {
+            let months = budget.get_budget_months()?
+            Output { body: if json { std.json.encode(months) } else { std.text.join(months, "\n") } }
+        },
+        .Month { month } => {
+            let summary = budget.get_budget_month(month)?
+            Output { body: if json { std.json.encode(summary) } else { show_month(summary) } }
+        },
+        .SetAmount { month, category, amount } => {
+            budget.set_budget_amount(month, category, amount)?
+            saved(json, "Allocated $amount for $month")
+        },
+        .SetCarryover { month, category, value } => {
+            budget.set_budget_carryover(month, category, value == .On)?
+            let label = if value == .On { "on" } else { "off" }
+            saved(json, "Carryover $label from $month")
+        },
+        .Hold { month, amount } => {
+            let held = budget.hold_budget_for_next_month(month, amount)?
+            let text = if held { "Reserved funds for next month" } else { "No funds available" }
+            Output { body: if json { std.json.encode(held) } else { text }, saved: held }
+        },
+        .ResetHold { month } => {
+            budget.reset_budget_hold(month)?
+            saved(json, "Released the hold for $month")
+        },
+    }
+}

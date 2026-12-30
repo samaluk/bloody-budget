@@ -20,3 +20,10 @@ run = [
   "blood --frozen lint",
   "blood --frozen test",
 ]
+
+[tasks.build]
+run = [
+  "blood pkg fetch",
+  "mkdir -p .build",
+  "blood --frozen build budgetcli.main --release -o .build/bloody-budget",
+]

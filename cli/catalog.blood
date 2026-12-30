@@ -1,0 +1,105 @@
+namespace budgetcli
+
+@derive(cli.Command)
+priv enum PayeeAction {
+    @cli.Command(root: true, help: "List payees") List,
+    @cli.Command(help: "Create a payee") Create { name: str },
+    @cli.Command(help: "Rename a payee") Update { id: str, name: str },
+    @cli.Command(help: "Merge existing payees into another payee") Merge {
+        target: str,
+        @cli.Command(help: "Source payee ID, repeat for multiple sources") source: Vec<str>,
+    },
+    @cli.Command(help: "Delete a payee") Delete { id: str },
+}
+
+priv fn payees(budget: actual.Budget, action: PayeeAction, json: bool) -> Output
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { cli.Usage, actual.Error, sql.Error, std.sys.IoError, std.os.Errno } {
+    match action {
+        .List => {
+            let rows = budget.get_payees()?
+            if json { return Output { body: std.json.encode(rows) } }
+            let lines: Vec<str> = ["ID\tNAME\tTRANSFER ACCOUNT"]
+            for row in rows {
+                let transfer = std.text.escape_term_hazards(row.transfer_acct ?? "")
+                lines.push("${std.text.escape_term_hazards(row.id)}\t${std.text.escape_term_hazards(row.name)}\t$transfer")
+            }
+            Output { body: std.text.join(lines, "\n") }
+        },
+        .Create { name } => created(json, budget.create_payee(name)?),
+        .Update { id, name } => {
+            budget.update_payee(id, name)?
+            saved(json, "Payee updated")
+        },
+        .Merge { target, source } => {
+            if source.is_empty() { fail cli.refuse("Provide at least one --source payee ID") }
+            budget.merge_payees(target, source)?
+            saved(json, "Merged ${source.len()} payees")
+        },
+        .Delete { id } => {
+            budget.delete_payee(id)?
+            saved(json, "Payee deleted")
+        },
+    }
+}
+
+@derive(Copy, cli.Value)
+priv enum Visibility { All, Visible, Hidden }
+
+priv fn hidden(view_filter: Visibility) -> Option<bool> {
+    match view_filter { .All => .None, .Visible => .Some(false), .Hidden => .Some(true) }
+}
+
+@derive(cli.Command)
+priv enum CategoryAction {
+    @cli.Command(root: true, help: "List categories") List {
+        @cli.Command(default: "all") visibility: Visibility,
+    },
+    @cli.Command(help: "List category groups and their members") Groups {
+        @cli.Command(default: "all") visibility: Visibility,
+    },
+    @cli.Command(help: "Create a category") Create { name: str, group: str, income: bool, hidden: bool },
+    @cli.Command(help: "Apply a category patch") Update {
+        id: str, @cli.Command(default: "-", help: "JSON object file or - for stdin") file: str,
+    },
+    @cli.Command(help: "Delete a category and optionally transfer its activity") Delete {
+        id: str, @cli.Command(help: "Destination category ID") transfer: Option<str>,
+    },
+}
+
+priv fn categories(budget: actual.Budget, action: CategoryAction, json: bool) -> Output
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { actual.Error, sql.Error, std.sys.IoError, std.os.Errno, std.json.Bad } {
+    match action {
+        .List { visibility } => {
+            let rows = budget.get_categories(hidden(visibility))?
+            if json { return Output { body: std.json.encode(rows) } }
+            let lines: Vec<str> = ["ID\tNAME\tGROUP\tINCOME\tHIDDEN"]
+            for row in rows {
+                lines.push("${std.text.escape_term_hazards(row.id)}\t${std.text.escape_term_hazards(row.name)}\t${std.text.escape_term_hazards(row.group_id)}\t${row.is_income}\t${row.hidden}")
+            }
+            Output { body: std.text.join(lines, "\n") }
+        },
+        .Groups { visibility } => {
+            let groups = budget.get_category_groups(hidden(visibility))?
+            if json { return Output { body: std.json.encode(groups) } }
+            let lines: Vec<str> = ["ID\tGROUP / CATEGORY"]
+            for group in groups {
+                lines.push("${std.text.escape_term_hazards(group.id)}\t${std.text.escape_term_hazards(group.name)}")
+                for row in group.categories { lines.push("${std.text.escape_term_hazards(row.id)}\t  ${std.text.escape_term_hazards(row.name)}") }
+            }
+            Output { body: std.text.join(lines, "\n") }
+        },
+        .Create { name, group, income, hidden } => {
+            let id = budget.create_category(.{ name: name.clone(), group_id: group.clone(), is_income: income, hidden })?
+            created(json, id)
+        },
+        .Update { id, file } => {
+            budget.update_category(id, input<actual.CategoryPatch>(file)?)?
+            saved(json, "Category updated")
+        },
+        .Delete { id, transfer } => {
+            budget.delete_category(id, transfer)?
+            saved(json, "Category deleted")
+        },
+    }
+}

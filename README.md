@@ -1,6 +1,6 @@
 # Bloody Budget
 
-A headless Blood library for syncing [Actual Budget](https://actualbudget.org/) data. Download an unencrypted budget once, work against a local SQLite cache and sync incremental changes. The library manages accounts, transactions, payees, categories, import rules and monthly allocations. It uses Blood's HTTP, ZIP, protobuf, regex and SQLite packages and runs without Node, external commands or a system SQLite library.
+A headless Blood library and CLI for [Actual Budget](https://actualbudget.org/). Download an unencrypted budget once, work against a local SQLite cache and sync incremental changes. Both interfaces manage accounts, transactions, payees, categories, import rules and monthly allocations. They run without Node, external commands or a system SQLite library.
 
 ## Try it locally
 
@@ -10,6 +10,8 @@ Use [mise](https://mise.jdx.dev/) on Linux. From the repository root, run the na
 mise trust
 mise install
 mise run check
+mise run build
+.build/bloody-budget --help
 ```
 
 To see a round trip through a real server, run the isolated rehearsal from the same checkout.
@@ -33,6 +35,48 @@ In `npm test`, the official client creates an account, uploads the snapshot and 
 `test:recovery` withholds a successful write receipt, checks that the same timestamps survive a restart and delivers an older edit behind the saved cursor.
 
 The test commands fetch package provenance before frozen Blood commands. The native suite uses a stub HTTP service and real SQLite files. Node is only needed inside `bench/`.
+
+## Use the CLI
+
+Run `.build/bloody-budget` from this checkout or put the binary on your path. Use a throwaway server on `127.0.0.1` and synthetic data while testing. The CLI needs the server URL and one password source. All commands except `login` also need the sync ID from Actual's settings.
+
+| Flag | Environment variable | Purpose |
+| --- | --- | --- |
+| `--server` | `BLOODY_BUDGET_SERVER` | Actual server URL |
+| `--sync-id` | `BLOODY_BUDGET_SYNC_ID` | Budget sync ID |
+| `--data-dir` | `BLOODY_BUDGET_DATA_DIR` | Cache location, defaults to `$XDG_DATA_HOME/bloody-budget` or `$HOME/.local/share/bloody-budget` |
+| `--password-file` | `BLOODY_BUDGET_PASSWORD_FILE` | Private regular file with one password line, mode 0600 |
+
+Flags override their corresponding environment variables. You can also supply `BLOODY_BUDGET_PASSWORD` alone. Combining it with a password file fails. The CLI rejects symlinks, multiply linked files and group or other access. It preserves spaces and strips one final LF or CRLF. There is no password argument. Each invocation authenticates in memory.
+
+```sh
+bb=.build/bloody-budget
+"$bb" login
+"$bb" download
+"$bb" accounts --json
+"$bb" transactions --account "$ACCOUNT" --start 2026-06-01 --end 2026-06-30
+printf '%s\n' '[{"date":"2026-06-05","amount":-1234,"imported_id":"bank-1","payee_name":"CAFÉ ÑANDÚ"}]' |
+  "$bb" import --account "$ACCOUNT" --dry-run
+printf '%s\n' '{"cleared":true,"max_amount":-1}' | "$bb" query group --by month --file - --json
+"$bb" budget months
+"$bb" budget month --month "$MONTH"
+```
+
+Use the account ID from `accounts` for `ACCOUNT` and a month from `budget months` for `MONTH`. Each budget command opens the cache and syncs before it runs. Successful edits also sync afterward. If a write is saved locally and the exchange fails, run `sync` to resend the original changes. Repeating an `add` or `create` command can produce duplicates.
+
+| Command | Subcommands |
+| --- | --- |
+| `accounts` | `create`, `update`, `balance`, `close`, `reopen`, `delete` |
+| `transactions` | `add`, `update`, `delete` |
+| `payees` | `create`, `update`, `merge`, `delete` |
+| `categories` | `groups`, `create`, `update`, `delete` |
+| `rules` | `create`, `update`, `delete` |
+| `budget` | `months`, `month`, `set-amount`, `set-carryover`, `hold`, `reset-hold` |
+| `query` | `totals`, `group` |
+
+Use `--help` at any level. `import` and `transactions add` read a JSON array. Account, transaction and category updates take an ID and a JSON patch. Rule writes take a whole rule, including its ID for updates. These commands read stdin by default or a path supplied with `--file`. Queries take an optional JSON filter with `--file PATH` or `--file -` and return all matches by default.
+
+`--json` writes one result to stdout. Errors go to stderr and include `saved_locally: true` when a committed change needs another sync. Exit codes are 0 for success, 1 for operational failures and 2 for usage or input errors.
 
 ## Use the library
 
@@ -88,7 +132,7 @@ pub fn main() fails { actual.Error, sql.Error, std.sys.IoError, std.os.Errno, st
 }
 ```
 
-`download_budget` takes Actual's **sync ID**. It resolves the active file, installs the database atomically on first use and syncs before returning. Later calls with the same server, sync ID and directory reopen the cache. The session keeps the authentication token in memory. File handles and database connections close within each operation.
+`download_budget` takes Actual's **sync ID**. It resolves the active file, installs the database atomically on first use and syncs before returning. Later calls with the same server, sync ID and directory reopen the cache. Use `let (budget, opened) = session.open_budget(sync_id)?` to inspect `opened.downloaded` and `opened.sync` for that exchange. The session keeps the authentication token in memory. File handles and database connections close within each operation.
 
 `sync` reports the number of cells sent, newly received and HTTP rounds used. Writes keep their original hybrid logical timestamps until the server's Merkle tree agrees with the local log. If the trees differ, the client retries from the earliest differing time range. An interrupted write can be retried by reopening the budget. A conflicting timestamp or a changed remote file identity fails without silently replacing the cache.
 
@@ -156,4 +200,4 @@ Arbitrary ActualQL expressions, joins and user-supplied SQL are outside this int
 
 Use synthetic loopback data while the project is experimental. The cache holds plaintext financial data. The tests cover the schema produced by Actual 26.12.0. The library adds its own cache tables and does not migrate arbitrary historical Actual schemas. Encrypted budgets are rejected. Blood's TLS implementation is experimental and unaudited.
 
-The CLI, performance benchmarks and encrypted budgets are planned separately. This library does not manage bank connections.
+Performance benchmarks and encrypted budgets are planned separately. This library does not manage bank connections.

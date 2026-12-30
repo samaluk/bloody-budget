@@ -1,0 +1,43 @@
+namespace budgetcli
+
+@derive(cli.Command)
+priv enum RuleAction {
+    @cli.Command(root: true, help: "List import rules") List,
+    @cli.Command(help: "Create an import rule") Create {
+        @cli.Command(default: "-", help: "JSON rule file or - for stdin") file: str,
+    },
+    @cli.Command(help: "Replace a rule using its ID in the JSON object") Update {
+        @cli.Command(default: "-", help: "JSON rule file or - for stdin") file: str,
+    },
+    @cli.Command(help: "Delete an import rule") Delete { id: str },
+}
+
+priv fn rules(budget: actual.Budget, action: RuleAction, json: bool) -> Output
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { actual.Error, sql.Error, std.sys.IoError, std.os.Errno, std.json.Bad } {
+    match action {
+        .List => {
+            let rows = budget.get_rules()?
+            if json { return Output { body: std.json.encode(rows) } }
+            let lines: Vec<str> = ["ID\tSTAGE\tCONDITIONS\tACTIONS"]
+            for row in rows {
+                let stage = std.text.escape_term_hazards(row.stage ?? "default")
+                let conditions = std.text.escape_term_hazards(std.json.encode(row.conditions))
+                let actions = std.text.escape_term_hazards(std.json.encode(row.actions))
+                lines.push("${std.text.escape_term_hazards(row.id)}\t$stage\t$conditions\t$actions")
+            }
+            Output { body: std.text.join(lines, "\n") }
+        },
+        .Create { file } | .Update { file } => {
+            let rule = input<actual.Rule>(file)?
+            let result = if action is .Create { .. } { budget.create_rule(rule)? } else { budget.update_rule(rule)? }
+            let text = "Saved rule ${std.text.escape_term_hazards(result.id)}"
+            Output { body: if json { std.json.encode(result) } else { text }, saved: true }
+        },
+        .Delete { id } => {
+            let removed = budget.delete_rule(id)?
+            let text = if removed { "Rule deleted" } else { "Rule already absent" }
+            Output { body: if json { std.json.encode(removed) } else { text }, saved: removed }
+        },
+    }
+}

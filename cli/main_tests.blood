@@ -1,0 +1,84 @@
+namespace budgetcli
+
+test "CLI help and invalid combinations require no credentials or requests" {
+    provide { std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Env.Test, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+        assert cli_main(["budget", "--help"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("set-carryover")
+        std.sys.Stdio.Capture.clear_stdout()
+        let invalid: Vec<Vec<str>> = [
+            ["--json", "--password=synthetic-secret", "login"],
+            ["accounts", "create", "--json"],
+            ["transactions", "--account", "one", "--json"],
+            ["--json", "import", "--account", "one", "--reimport-deleted", "--respect-deletions"],
+            ["budget", "set-carryover", "--month", "2026-06", "--category", "one", "--value", "invalid", "--json"],
+            ["query", "--order", "bad", "--json"],
+        ]
+        for args in invalid {
+            assert cli_main(args) == 2
+            let message = std.json.decode<Failure>(std.sys.Stdio.Capture.stderr_text()?)?
+            assert !message.error.is_empty() && !message.error.contains("synthetic-secret")
+            std.sys.Stdio.Capture.clear_stderr()
+        }
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "CLI login accepts one password source, keeps significant spaces and never prints credentials" {
+    provide { std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Env.Test, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let path = std.path.join(temp.path(), "private")
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, " space preserved \r\n")?
+        std.sys.Env.Test.set("BLOODY_BUDGET_SERVER", "http://127.0.0.1:3141")
+        std.sys.Env.Test.set("BLOODY_BUDGET_PASSWORD_FILE", path)
+        assert password(.None)? == " space preserved "
+        std.sys.Env.Test.set("BLOODY_BUDGET_PASSWORD", "synthetic-secret")
+        assert cli_main(["--json", "login"]) == 2
+        assert http.ClientStubCtrl.request_count() == 0
+        std.sys.Env.Test.unset("BLOODY_BUDGET_PASSWORD_FILE")
+        for invalid in ["", "two\nlines", "two\rlines"] {
+            std.sys.Env.Test.set("BLOODY_BUDGET_PASSWORD", invalid)
+            assert cli_main(["login"]) == 2
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+        std.sys.Env.Test.set("BLOODY_BUDGET_PASSWORD", "synthetic-secret")
+        http.ClientStubCtrl.on_post("/account/login", 200, r#"{"status":"ok","data":{"token":"synthetic-token"}}"#)
+        assert cli_main(["--json", "login"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"authenticated\":true}\n"
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/account/login", 401, "synthetic-secret")
+        assert cli_main(["--json", "login"]) == 1
+        let errors = std.sys.Stdio.Capture.stderr_text()?
+        assert errors.contains("Authentication failed")
+        assert !errors.contains("synthetic-secret") && !errors.contains("synthetic-token")
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "CLI terminal output escapes remote control characters while JSON preserves the values" {
+    let row = std.json.decode<actual.Transaction>(r#"{"id":"id","account":"one","amount":-5,"date":"2026-01-02",
+        "notes":"a\u001b[Mb\nc","cleared":true,"reconciled":false,"is_parent":false,"is_child":false,"starting_balance_flag":false}"#)?
+    let rows: Vec<actual.Transaction> = [row]
+    let human = show_transactions(rows, false)
+    assert !human.body.contains("\x1b") && human.body.contains("a\\x1b[Mb\\nc")
+    let json = show_transactions(rows, true)
+    assert std.json.decode<Vec<actual.Transaction>>(json.body)?[0].notes == rows[0].notes
+}
+
+test "CLI reads a typed JSON filter from stdin and uses XDG or an explicit directory" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/synthetic")
+        assert data_dir(.None)? == "/synthetic/.local/share/bloody-budget"
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/fixture")
+        assert data_dir(.None)? == "/fixture/bloody-budget"
+        std.sys.Env.Test.set("BLOODY_BUDGET_DATA_DIR", "/private")
+        assert data_dir(.None)? == "/private"
+        assert data_dir(.Some("/explicit"))? == "/explicit"
+        std.sys.Stdio.Capture.feed_text(r#"{"account":"one","cleared":false,"splits":"grouped"}"#)
+        let filter = input<actual.TransactionQuery>("-")?
+        assert filter.account == .Some("one") && filter.cleared == .Some(false) && filter.splits == .Grouped
+    }
+}

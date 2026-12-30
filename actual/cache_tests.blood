@@ -78,7 +78,10 @@ test "an invalid snapshot cannot become a cache and a changed remote identity ca
         sample_login()
         http.ClientStubCtrl.on_bytes(.Get, .Exact { path: "/actual/sync/download-user-file" }, 200, sample_zip(temp.path())?)
         sample_receipt("{}")
-        let budget = session.download_budget("group")?
+        let (budget, first) = session.open_budget("group")?
+        assert first.downloaded && first.sync == SyncResult { rounds: 1 }
+        let (_, again) = session.open_budget("group")?
+        assert !again.downloaded && again.sync == first.sync
         http.ClientStubCtrl.clear_routes()
         http.ClientStubCtrl.clear_requests()
         http.ClientStubCtrl.on_get("/actual/sync/list-user-files", 200, r#"{"status":"ok","data":[

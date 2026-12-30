@@ -1,0 +1,61 @@
+namespace budgetcli
+
+@derive(Copy, cli.Value)
+priv enum Order { Default, DateAsc, DateDesc, AmountAsc, AmountDesc }
+
+@derive(Copy, cli.Value)
+priv enum Bucket { Account, Payee, Category, Month, Date }
+
+@derive(cli.Command)
+priv enum QueryAction {
+    @cli.Command(root: true, help: "Read matching transactions") Rows {
+        @cli.Command(help: "JSON filter file or - for stdin") file: Option<str>,
+        @cli.Command(help: "Sort results", default: "default") order: Order,
+        @cli.Command(help: "Maximum rows") limit: Option<u32>,
+        @cli.Command(help: "Skip this many rows", default: "0") offset: u32,
+    },
+    @cli.Command(help: "Count and sum matching transactions") Totals {
+        @cli.Command(help: "JSON filter file or - for stdin") file: Option<str>,
+    },
+    @cli.Command(help: "Count and sum per group") Group {
+        by: Bucket,
+        @cli.Command(help: "JSON filter file or - for stdin") file: Option<str>,
+    },
+}
+
+priv fn filters(file: Option<str>) -> actual.TransactionQuery
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+    if file is .Some(path) { return input<actual.TransactionQuery>(path)? }
+    actual.TransactionQuery {}
+}
+
+priv fn queries(budget: actual.Budget, action: QueryAction, json: bool) -> Output
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { actual.Error, sql.Error, std.sys.IoError, std.json.Bad } {
+    match action {
+        .Rows { file, order, limit, offset } => {
+            let sort: actual.TransactionOrder = match order {
+                .Default => .Default, .DateAsc => .DateAsc, .DateDesc => .DateDesc, .AmountAsc => .AmountAsc, .AmountDesc => .AmountDesc,
+            }
+            let rows = budget.query_transactions(filters(file)?, actual.TransactionPage { order: sort, limit, offset })?
+            show_transactions(rows, json)
+        },
+        .Totals { file } => {
+            let result = budget.transaction_totals(filters(file)?)?
+            let text = "${result.count} transactions · total ${result.total}"
+            Output { body: if json { std.json.encode(result) } else { text } }
+        },
+        .Group { by, file } => {
+            let group: actual.TransactionGroup = match by {
+                .Account => .Account, .Payee => .Payee, .Category => .Category, .Month => .Month, .Date => .Date,
+            }
+            let rows = budget.group_transactions(group, filters(file)?)?
+            if json { return Output { body: std.json.encode(rows) } }
+            let lines: Vec<str> = ["KEY\tCOUNT\tTOTAL"]
+            for row in rows {
+                let key = std.text.escape_term_hazards(row.key ?? "-")
+                lines.push("$key\t${row.count}\t${row.total}")
+            }
+            Output { body: std.text.join(lines, "\n") }
+        },
+    }
+}
