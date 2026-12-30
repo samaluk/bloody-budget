@@ -1,0 +1,95 @@
+namespace actual
+
+priv fn fixture(directory: str) -> Budget
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, http.ClientStubCtrl }
+    fails { sql.Error, Error, std.sys.IoError, std.os.Errno, zip.Error } {
+    let settings = config()
+    settings.data_dir = directory.clone()
+    sample_login()
+    http.ClientStubCtrl.on_bytes(.Get, .Exact { path: "/actual/sync/download-user-file" }, 200, sample_zip(directory)?)
+    sample_receipt("{}")
+    init(settings)?.download_budget("group")?
+}
+
+test "account patches distinguish absent fields from a cleared balance" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let budget = fixture(temp.path())?
+        budget.update_account("one", AccountPatch { balance_current: .Set(123) })?
+        let rename = std.json.decode<AccountPatch>(r#"{"name":"Daily"}"#)?
+        budget.update_account("one", rename)?
+        let rows = budget.get_accounts()?
+        assert rows[0].name == "Daily" && rows[0].balance_current == .Some(123)
+        budget.update_account("one", std.json.decode<AccountPatch>(r#"{"balance_current":null}"#)?)?
+        assert budget.get_accounts()?[0].balance_current.is_none()
+    }
+}
+
+test "payee merges forward previous aliases and cannot absorb a transfer account" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let budget = fixture(temp.path())?
+        let a = budget.create_payee("A")?
+        let b = budget.create_payee("B")?
+        let c = budget.create_payee("C")?
+        budget.update_payee(c, "Shop")?
+        budget.merge_payees(b, [a])?
+        let rejected = try { budget.merge_payees(c, [b.clone(), "transfer"])?; false } catch {
+            Error.ProtectedTransfer => true, _ => ?,
+        }
+        assert rejected && budget.get_payees()?.len() == 3
+        budget.merge_payees(c, [b])?
+        let active = budget.get_payees()?
+        assert active.len() == 2 && active[0].name == "Shop" && active[1].name == "Everyday"
+        provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
+            assert sql"SELECT count(*) FROM payee_mapping WHERE targetId = $c".scalar<i64>()? == 3
+        }
+        budget.delete_payee(c)?
+        assert budget.get_payees()?.len() == 1
+    }
+}
+
+test "categories preserve omitted fields and transfer aliases within the same income type" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let budget = fixture(temp.path())?
+        let food = budget.create_category(.{ name: "Food", group_id: "group1" })?
+        let duplicate: Option<str> = try budget.create_category(.{ name: " FOOD ", group_id: "group1" })
+        assert duplicate.is_none()
+        let snacks = budget.create_category(.{ name: "Snacks", group_id: "group1" })?
+        budget.update_category(snacks, .{ hidden: .Set(true) })?
+        assert budget.get_category_groups()?[0].categories.len() == 2
+        assert budget.get_categories(.Some(false))?[0].id == food
+        assert budget.get_categories(.Some(true))?[0].name == "Snacks"
+        budget.delete_category(snacks, .Some(food.clone()))?
+        assert budget.get_categories()?.len() == 1
+        provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
+            assert sql"SELECT transferId FROM category_mapping WHERE id = $snacks".scalar<str>()? == food
+        }
+    }
+}
+
+test "closing transfers the whole balance as a linked pair and deleting keeps the other account intact" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let budget = fixture(temp.path())?
+        let id = budget.create_account(.{ name: "Checking", initial_balance: 12003 })?
+        assert budget.get_account_balance(id)? == 12003
+        assert budget.get_account_balance(id, .Some("2000-01-01"))? == 0
+        let blocked = try { budget.close_account(id)?; false } catch { Error.BalanceRemaining => true, _ => ? }
+        assert blocked && budget.get_account_balance(id)? == 12003
+        budget.close_account(id, transfer_account_id: .Some("one"))?
+        assert budget.get_account_balance(id)? == 0 && budget.get_account_balance("one")? == 12003
+        let entries = budget.get_transactions("one", "2000-01-01", "2200-01-01")?
+        assert entries.len() == 1 && entries[0].transfer_id.is_some()
+        budget.reopen_account(id)?
+        budget.delete_account(id)?
+        let kept = budget.get_transactions("one", "2000-01-01", "2200-01-01")?
+        assert kept[0].transfer_id.is_none() && kept[0].payee.is_none()
+        assert budget.get_accounts()?.len() == 1
+    }
+}

@@ -5,7 +5,11 @@ priv fn sample_zip(directory: str) -> Vec<u8>
     let path = std.path.join(directory, "seed.sqlite")
     provide { sql.sqlite.Open(path, .{}) } {
         sql.exec_script(SAMPLE_SCHEMA)?
-        sql.exec_script("INSERT INTO accounts(id,name) VALUES('one','Everyday');
+        sql.exec_script("INSERT INTO category_groups(id,name) VALUES('group1','Usual Expenses');
+            INSERT INTO category_groups(id,name,is_income) VALUES('group2','Income',1);
+            INSERT INTO accounts(id,name) VALUES('one','Everyday');
+            INSERT INTO payees(id,name,transfer_acct) VALUES('transfer','','one');
+            INSERT INTO payee_mapping(id,targetId) VALUES('transfer','transfer');
             INSERT INTO accounts(id,name,tombstone) VALUES('two','Deleted',1)")?
     }
     let archive = zip.Archive.new()

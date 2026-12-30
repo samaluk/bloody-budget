@@ -1,0 +1,26 @@
+namespace actual
+
+priv fn pair_transfer(mut edits: Changes, source: str, id: str, target: str, input: ImportTransaction, order: i64)
+    needs { sql.Db, std.sys.Random } fails { Error, sql.Error, std.os.Errno } {
+    if target == source { fail .ProtectedTransfer }
+    let other = std.Uuid.v4()?.text()
+    let mirror = ImportTransaction {
+        date: input.date.clone(), amount: -checked_amount(input.amount)?, payee: .Some(transfer_payee(source)?),
+        notes: input.notes.clone(), schedule: input.schedule.clone(), cleared: .Some(false),
+    }
+    insert_entry(mut edits, other, target, mirror, order)?
+    put(mut edits, "transactions", id, "transferred_id", sql.text(other))
+    put(mut edits, "transactions", other, "transferred_id", sql.text(id))
+    if input.category.is_some() && same_budget(source, target)? {
+        put(mut edits, "transactions", id, "category", .Null)
+    }
+}
+
+priv fn same_budget(source: str, target: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT a.offbudget = b.offbudget FROM accounts a JOIN accounts b ON b.id = $target WHERE a.id = $source".scalar<bool>()?
+}
+
+priv fn detach(mut edits: Changes, id: str) {
+    put(mut edits, "transactions", id, "description", .Null)
+    put(mut edits, "transactions", id, "transferred_id", .Null)
+}

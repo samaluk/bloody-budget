@@ -1,0 +1,164 @@
+namespace actual
+
+@derive(std.Json)
+pub struct Split {
+    pub amount: i64
+    pub category: Option<str> = .None
+    pub notes: Option<str> = .None
+    pub payee: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct ImportTransaction {
+    pub date: str
+    pub amount: i64 = 0
+    pub payee: Option<str> = .None
+    pub payee_name: Option<str> = .None
+    pub category: Option<str> = .None
+    pub notes: Option<str> = .None
+    pub imported_id: Option<str> = .None
+    pub imported_payee: Option<str> = .None
+    pub cleared: Option<bool> = .None
+    pub reconciled: bool = false
+    pub schedule: Option<str> = .None
+    pub raw_synced_data: Option<str> = .None
+    pub subtransactions: Vec<Split> = []
+}
+
+@derive(sql.Row)
+priv struct Entry {
+    priv id: str
+    priv account: str
+    priv date: i64
+    priv amount: i64
+    priv payee: Option<str>
+    priv category: Option<str>
+    priv notes: Option<str>
+    priv imported_id: Option<str>
+    priv imported_payee: Option<str>
+    priv cleared: bool
+    priv reconciled: bool
+    priv sort_order: Option<f64>
+    priv is_parent: bool
+    priv is_child: bool
+    priv parent_id: Option<str>
+    priv starting_balance_flag: bool
+    priv transfer_id: Option<str>
+    priv schedule: Option<str>
+    priv raw_synced_data: Option<str>
+    priv error: Option<str>
+    priv tombstone: bool
+}
+
+@derive(std.Json)
+pub struct Transaction {
+    pub id: str
+    pub account: str
+    pub date: str
+    pub amount: i64
+    pub payee: Option<str>
+    pub category: Option<str>
+    pub notes: Option<str>
+    pub imported_id: Option<str>
+    pub imported_payee: Option<str>
+    pub cleared: bool
+    pub reconciled: bool
+    pub sort_order: Option<f64>
+    pub is_parent: bool
+    pub is_child: bool
+    pub parent_id: Option<str>
+    pub starting_balance_flag: bool
+    pub transfer_id: Option<str>
+    pub schedule: Option<str>
+    pub raw_synced_data: Option<str>
+    pub error: Option<std.json.Value>
+    pub subtransactions: Vec<Transaction> = []
+}
+
+priv fn day(date: str) -> i64 fails { Error } {
+    let parsed = try { std.time.parse_date(date)? } catch { _ => fail .InvalidDate }
+    if date.len() != 10 || std.time.format_date(parsed) != date || date < "1000-01-01" { fail .InvalidDate }
+    std.time.days_from_civil(parsed)
+}
+
+priv fn date_repr(date: str) -> i64 fails { Error } {
+    let _ = day(date)?
+    try { std.num.parse_i64(date.replace("-", ""))? } catch { _ => fail .InvalidDate }
+}
+
+priv fn date_text(number: i64) -> str fails { Error } {
+    let raw = "$number"
+    if raw.len() != 8 { fail .InvalidDate }
+    let date = "${raw[0..4]}-${raw[4..6]}-${raw[6..8]}"
+    let _ = day(date)?
+    date
+}
+
+priv fn today() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())[0..10].clone()
+}
+
+priv fn transaction(move row: Entry) -> Transaction fails { Error } {
+    let error: Option<std.json.Value> = if row.error is .Some(text) {
+        try { .Some(std.json.Value.parse(text)?) } catch { _ => fail .InvalidCache }
+    } else { .None }
+    Transaction {
+        id: row.id, account: row.account, date: date_text(row.date)?, amount: row.amount, payee: row.payee,
+        category: row.category, notes: row.notes, imported_id: row.imported_id, imported_payee: row.imported_payee,
+        cleared: row.cleared, reconciled: row.reconciled, sort_order: row.sort_order, is_parent: row.is_parent,
+        is_child: row.is_child, parent_id: row.parent_id, starting_balance_flag: row.starting_balance_flag,
+        transfer_id: row.transfer_id, schedule: row.schedule, raw_synced_data: row.raw_synced_data, error,
+    }
+}
+
+pub fn Budget.get_transactions(budget: Budget, account: str, start_date: str, end_date: str) -> Vec<Transaction>
+    needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error, std.sys.IoError } {
+    let start = date_repr(start_date)?
+    let end = date_repr(end_date)?
+    if end < start { fail .InvalidDate }
+    provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
+        let _ = cursor(budget)?
+        let rows = sql"SELECT * FROM v_transactions WHERE account = $account AND date BETWEEN $start AND $end
+            ORDER BY date DESC, starting_balance_flag, sort_order DESC, id".query_as<Entry>()?
+        let results = Vec.new<Transaction>()
+        let parents = Map.new<str, u64>()
+        for row in rows {
+            if row.is_child { continue }
+            if row.is_parent { parents.insert(row.id.clone(), results.len()) }
+            results.push(transaction(row.clone())?)
+        }
+        for row in rows {
+            if row.parent_id is .Some(parent) && parents.lookup(parent) is .Some(index) {
+                results[index].subtransactions.push(transaction(row.clone())?)
+            }
+        }
+        results
+    }
+}
+
+priv const MAX_AMOUNT: i64 = 9_007_199_254_740_991
+
+priv fn checked_amount(amount: i64) -> i64 fails { Error } {
+    if amount < -MAX_AMOUNT || amount > MAX_AMOUNT { fail .InvalidAmount }
+    amount
+}
+
+priv fn optional_text(mut edits: Changes, id: str, column: str, value: Option<str>) {
+    if value is .Some(text) { put(mut edits, "transactions", id, column, sql.text(text)) }
+}
+
+priv fn insert_entry(mut edits: Changes, id: str, account: str, input: ImportTransaction, order: i64) fails { Error } {
+    put(mut edits, "transactions", id, "acct", sql.text(account))
+    put(mut edits, "transactions", id, "amount", .Int(checked_amount(input.amount)?))
+    put(mut edits, "transactions", id, "date", .Int(date_repr(input.date)?))
+    put(mut edits, "transactions", id, "cleared", .Bool(input.cleared ?? true))
+    put(mut edits, "transactions", id, "sort_order", .Int(order))
+    if input.reconciled { put(mut edits, "transactions", id, "reconciled", .Bool(true)) }
+    optional_text(mut edits, id, "description", input.payee)
+    optional_text(mut edits, id, "category", input.category)
+    optional_text(mut edits, id, "notes", input.notes)
+    optional_text(mut edits, id, "financial_id", input.imported_id)
+    optional_text(mut edits, id, "imported_description", input.imported_payee)
+    optional_text(mut edits, id, "schedule", input.schedule)
+    optional_text(mut edits, id, "raw_synced_data", input.raw_synced_data)
+}

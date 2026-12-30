@@ -12,10 +12,158 @@ pub struct Account {
 
 pub fn Budget.get_accounts(budget: Budget) -> Vec<Account>
     needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, std.sys.IoError, Error } {
-    let path = database_path(budget)?
-    provide { sql.sqlite.Open(path, .{}) } {
+    provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
         let _ = cursor(budget)?
         sql"SELECT id, name, offbudget, closed, balance_current, account_group_id
             FROM accounts WHERE tombstone = 0 ORDER BY sort_order, name".query_as<Account>()?
     }
+}
+
+@derive(std.Json)
+pub struct AccountPatch {
+    pub name: std.FieldPatch<str> = .Unchanged
+    pub offbudget: std.FieldPatch<bool> = .Unchanged
+    pub closed: std.FieldPatch<bool> = .Unchanged
+    pub balance_current: std.FieldPatch<i64> = .Unchanged
+    pub account_group_id: std.FieldPatch<str> = .Unchanged
+}
+
+pub fn Budget.update_account(budget: Budget, id: str, fields: AccountPatch)
+    needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error, std.sys.IoError } {
+    provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
+        mutate(budget, |mut edits: Changes| {
+            require_row("accounts", id)?
+            if fields.name is .Clear { fail .InvalidField }
+            if fields.name is .Set(value) { put(mut edits, "accounts", id, "name", .Text(name_of(value)?)) }
+            if fields.balance_current is .Set(value) { let _ = checked_amount(value)? }
+            if fields.account_group_id is .Set(group) { require_row("account_groups", group)? }
+            apply_patch(mut edits, "accounts", id, "offbudget", fields.offbudget, false)?
+            apply_patch(mut edits, "accounts", id, "closed", fields.closed, false)?
+            apply_patch(mut edits, "accounts", id, "balance_current", fields.balance_current, true)?
+            apply_patch(mut edits, "accounts", id, "account_group_id", fields.account_group_id, true)?
+        })?
+    }
+}
+
+@derive(std.Json)
+pub struct NewAccount {
+    pub name: str
+    pub offbudget: bool = false
+    pub closed: bool = false
+    pub initial_balance: i64 = 0
+}
+
+priv fn opening_balance(mut edits: Changes, id: str, account: NewAccount)
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.os.Errno } {
+    let payee = sql"SELECT id FROM payees WHERE lower(name) = 'starting balance' AND tombstone = 0 LIMIT 1".scalar_opt<str>()?
+    if payee.is_none() {
+        let fresh = std.Uuid.v4()?.text()
+        insert_payee(mut edits, fresh, "Starting Balance", .None)
+        payee = .Some(fresh)
+    }
+    let category: Option<str> = if account.offbudget { .None } else {
+        sql"SELECT id FROM categories WHERE is_income = 1 AND tombstone = 0
+            ORDER BY lower(name) = 'starting balances' DESC LIMIT 1".scalar_opt<str>()?
+    }
+    let entry = ImportTransaction { amount: account.initial_balance, date: today(), payee, category }
+    let row = std.Uuid.v4()?.text()
+    insert_entry(mut edits, row, id, entry, std.sys.Clock.wall().ns / 1_000_000)?
+    put(mut edits, "transactions", row, "starting_balance_flag", .Bool(true))
+}
+
+pub fn Budget.create_account(budget: Budget, account: NewAccount) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError, std.os.Errno } {
+    provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
+        mutate(budget, |mut edits: Changes| -> str {
+            let id = std.Uuid.v4()?.text()
+            let last = sql"SELECT max(sort_order) FROM accounts WHERE offbudget = ${account.offbudget}".scalar_opt<f64>()? ?? 0.0
+            put(mut edits, "accounts", id, "name", .Text(name_of(account.name)?))
+            put(mut edits, "accounts", id, "offbudget", .Bool(account.offbudget))
+            put(mut edits, "accounts", id, "closed", .Bool(account.closed))
+            put(mut edits, "accounts", id, "sort_order", .Real(last + 16384.0))
+            insert_payee(mut edits, std.Uuid.v4()?.text(), "", .Some(id.clone()))
+            if account.initial_balance != 0 { opening_balance(mut edits, id, account)? }
+            id
+        })?
+    }
+}
+
+priv fn balance(id: str, cutoff: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT sum(amount) FROM transactions WHERE acct = $id AND isParent = 0
+        AND tombstone = 0 AND date <= $cutoff".scalar_opt<i64>()? ?? 0
+}
+
+pub fn Budget.get_account_balance(budget: Budget, id: str, cutoff: Option<str> = .None) -> i64
+    needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error, std.sys.IoError } {
+    provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
+        let _ = cursor(budget)?
+        require_row("accounts", id)?
+        balance(id, date_repr(cutoff ?? today())?)?
+    }
+}
+
+priv fn transfer_payee(id: str) -> str needs { sql.Db } fails { Error, sql.Error } {
+    let .Some(payee) = sql"SELECT id FROM payees WHERE transfer_acct = $id AND tombstone = 0 LIMIT 1".scalar_opt<str>()?
+        else { fail .ProtectedTransfer }
+    payee
+}
+
+priv fn remove_account(mut edits: Changes, id: str) needs { sql.Db } fails { Error, sql.Error } {
+    put(mut edits, "accounts", id, "tombstone", .Bool(true))
+    put(mut edits, "payees", transfer_payee(id)?, "tombstone", .Bool(true))
+}
+
+pub fn Budget.delete_account(budget: Budget, id: str)
+    needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error, std.sys.IoError } {
+    provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
+        mutate(budget, |mut edits: Changes| {
+            require_row("accounts", id)?
+            let rows = sql"SELECT * FROM v_transactions WHERE account = $id".query_as<Entry>()?
+            for row in rows {
+                if row.transfer_id is .Some(other) { detach(mut edits, other) }
+                put(mut edits, "transactions", row.id, "tombstone", .Bool(true))
+            }
+            remove_account(mut edits, id)?
+        })?
+    }
+}
+
+@derive(std.Json)
+pub struct CloseOptions {
+    pub transfer_account_id: Option<str> = .None
+    pub transfer_category_id: Option<str> = .None
+}
+
+pub fn Budget.close_account(budget: Budget, id: str, options: CloseOptions = .{})
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError, std.os.Errno } {
+    provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
+        mutate(budget, |mut edits: Changes| {
+            require_row("accounts", id)?
+            if sql"SELECT closed FROM accounts WHERE id = $id".scalar<bool>()? { return }
+            if sql"SELECT count(*) FROM transactions WHERE acct = $id AND tombstone = 0".scalar<i64>()? == 0 {
+                return remove_account(mut edits, id)?
+            }
+            let total = checked_amount(balance(id, 99991231)?)?
+            if options.transfer_account_id == .Some(id.clone()) { fail .ProtectedTransfer }
+            if total != 0 {
+                let .Some(target) = options.transfer_account_id else { fail .BalanceRemaining }
+                require_row("accounts", target)?
+                if options.transfer_category_id is .Some(category) { require_row("categories", category)? }
+                let source = std.Uuid.v4()?.text()
+                let now = std.sys.Clock.wall().ns / 1_000_000
+                let outgoing = ImportTransaction {
+                    date: today(), amount: -total, payee: .Some(transfer_payee(target)?),
+                    notes: .Some("Closing account"), category: options.transfer_category_id.clone(),
+                }
+                insert_entry(mut edits, source, id, outgoing, now)?
+                pair_transfer(mut edits, id, source, target, outgoing, now)?
+            }
+            put(mut edits, "accounts", id, "closed", .Bool(true))
+        })?
+    }
+}
+
+pub fn Budget.reopen_account(budget: Budget, id: str)
+    needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error, std.sys.IoError } {
+    budget.update_account(id, .{ closed: .Set(false) })?
 }
