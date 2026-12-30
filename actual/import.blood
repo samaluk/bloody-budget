@@ -79,7 +79,7 @@ priv fn split_error(difference: i64) -> sql.Val {
 }
 
 priv fn post(mut changes: Changes, book: Catalog, id: str, input: ImportTransaction, order: i64, transfers: bool)
-    needs { sql.Db, std.sys.Random } fails { Error, sql.Error, std.os.Errno } {
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.os.Errno } {
     insert_entry(mut changes, id, book.account, input, order)?
     if transfers && book.transfers.lookup(input.payee ?? "") is .Some(target) {
         pair_transfer(mut changes, book.account, id, target, input, order)?
@@ -87,7 +87,7 @@ priv fn post(mut changes: Changes, book: Catalog, id: str, input: ImportTransact
 }
 
 priv fn add_parts(mut changes: Changes, book: Catalog, id: str, input: ImportTransaction, transfers: bool, mut ids: Vec<str>)
-    needs { sql.Db, std.sys.Random } fails { Error, sql.Error, std.os.Errno } {
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.os.Errno } {
     put(mut changes, "transactions", id, "isParent", .Bool(true))
     let difference = input.amount
     for i in 0..input.subtransactions.len() {
@@ -107,7 +107,7 @@ priv fn add_parts(mut changes: Changes, book: Catalog, id: str, input: ImportTra
 
 priv fn add_entry(mut changes: Changes, mut book: Catalog, move input: ImportTransaction, order: i64,
     options: ImportOptions, mut result: ImportResult)
-    needs { sql.Db, std.sys.Random } fails { Error, sql.Error, std.os.Errno } {
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.os.Errno } {
     let id = std.Uuid.v4()?.text()
     let split = !input.subtransactions.is_empty()
     if input.cleared.is_none() { input.cleared = .Some(options.default_cleared) }

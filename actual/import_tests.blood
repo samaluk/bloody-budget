@@ -78,3 +78,22 @@ test "starting balances and split children cannot absorb a bank transaction" {
         assert rows.len() == 4 && rows[3].starting_balance_flag
     }
 }
+
+test "deleted bank entries follow the account preference unless overridden" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let budget = fixture(temp.path())?
+        let batch = [ImportTransaction { date: "2026-01-01", amount: 1234, imported_id: .Some("deleted") }]
+        let first = budget.import_transactions("one", batch)?
+        budget.delete_transaction(first.added[0])?
+        assert budget.import_transactions("one", batch, reimport_deleted: .Some(false))?.ignored == 1
+        provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
+            let _ = sql"INSERT INTO preferences(id, value) VALUES ('sync-reimport-deleted-one', 'false')".exec()?
+        }
+        assert budget.import_transactions("one", batch)?.ignored == 1
+        let next = budget.import_transactions("one", batch, reimport_deleted: .Some(true))?
+        assert next.added.len() == 1 && first.added != next.added
+        assert budget.import_transactions("one", batch)?.ignored == 1 && budget.get_account_balance("one")? == 1234
+    }
+}

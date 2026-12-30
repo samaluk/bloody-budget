@@ -98,6 +98,11 @@ priv fn today() -> str needs { std.sys.Clock } {
     std.time.format_rfc3339(std.sys.Clock.wall())[0..10].clone()
 }
 
+priv fn entry_by_id(id: str) -> Entry needs { sql.Db } fails { Error, sql.Error } {
+    let .Some(row) = sql"SELECT * FROM v_transactions WHERE id = $id".query_opt<Entry>()? else { fail Error.NotFound }
+    row
+}
+
 priv fn transaction(move row: Entry) -> Transaction fails { Error } {
     let error: Option<std.json.Value> = if row.error is .Some(text) {
         try { .Some(std.json.Value.parse(text)?) } catch { _ => fail .InvalidCache }

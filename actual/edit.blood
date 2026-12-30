@@ -1,0 +1,142 @@
+namespace actual
+
+@derive(std.Json)
+pub struct TransactionPatch {
+    pub account: std.FieldPatch<str> = .Unchanged
+    pub date: std.FieldPatch<str> = .Unchanged
+    pub amount: std.FieldPatch<i64> = .Unchanged
+    pub payee: std.FieldPatch<str> = .Unchanged
+    pub category: std.FieldPatch<str> = .Unchanged
+    pub notes: std.FieldPatch<str> = .Unchanged
+    pub imported_id: std.FieldPatch<str> = .Unchanged
+    pub imported_payee: std.FieldPatch<str> = .Unchanged
+    pub cleared: std.FieldPatch<bool> = .Unchanged
+    pub reconciled: std.FieldPatch<bool> = .Unchanged
+    pub schedule: std.FieldPatch<str> = .Unchanged
+    pub raw_synced_data: std.FieldPatch<str> = .Unchanged
+    pub sort_order: std.FieldPatch<f64> = .Unchanged
+    pub subtransactions: std.FieldPatch<Vec<Split>> = .Unchanged
+}
+
+priv fn changed<T: sql.ToVal + std.Eq>(mut edits: Changes, id: str, column: str, before: T, after: T) fails { sql.Error } {
+    if before != after { put(mut edits, "transactions", id, column, sql.ToVal.to_val(after)?) }
+}
+
+priv fn children(parent: str) -> Vec<Entry> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM v_transactions WHERE parent_id = $parent AND is_child = 1".query_as<Entry>()?
+}
+
+priv fn update_total(mut edits: Changes, child: Entry, amount: Option<i64>) needs { sql.Db } fails { Error, sql.Error } {
+    let .Some(id) = child.parent_id else { fail .InvalidSplit }
+    let parent = entry_by_id(id)?
+    let parts = children(id)?
+    if !parent.is_parent || parts.is_empty() { fail .InvalidSplit }
+    if parts.len() == 1 && amount.is_none() {
+        put(mut edits, "transactions", id, "isParent", .Bool(false))
+        put(mut edits, "transactions", id, "error", .Null)
+        return
+    }
+    let diff = checked_amount(parent.amount)? - (amount ?? 0)
+    for part in parts {
+        if part.id != child.id { diff = checked_amount(diff - checked_amount(part.amount)?)? }
+    }
+    put(mut edits, "transactions", id, "error", split_error(diff))
+}
+
+priv fn remove_entry(mut edits: Changes, row: Entry) needs { sql.Db } fails { Error, sql.Error } {
+    remove_transfer(mut edits, row)?
+    put(mut edits, "transactions", row.id, "tombstone", .Bool(true))
+}
+
+pub fn Budget.delete_transaction(budget: Budget, id: str)
+    needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error, std.sys.IoError } {
+    provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
+        mutate(budget, |mut edits: Changes| {
+            let row = entry_by_id(id)?
+            if row.is_parent { for child in children(id)? { remove_entry(mut edits, child)? } }
+            if row.is_child { update_total(mut edits, row, .None)? }
+            remove_entry(mut edits, row)?
+        })?
+    }
+}
+
+priv fn edit_row(mut edits: Changes, book: Catalog, row: Entry, next: Entry)
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.os.Errno } {
+    changed(mut edits, row.id, "acct", row.account, next.account)?
+    changed(mut edits, row.id, "date", row.date, next.date)?
+    changed(mut edits, row.id, "amount", row.amount, next.amount)?
+    changed(mut edits, row.id, "cleared", row.cleared, next.cleared)?
+    changed(mut edits, row.id, "reconciled", row.reconciled, next.reconciled)?
+    changed(mut edits, row.id, "description", row.payee, next.payee)?
+    changed(mut edits, row.id, "category", row.category, next.category)?
+    changed(mut edits, row.id, "notes", row.notes, next.notes)?
+    changed(mut edits, row.id, "schedule", row.schedule, next.schedule)?
+    edit_transfer(mut edits, book, row, next)?
+}
+
+priv fn edit_split(mut edits: Changes, book: Catalog, row: Entry, next: Entry, replacement: std.FieldPatch<Vec<Split>>)
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.os.Errno } {
+    if replacement is .Unchanged {
+        if !row.is_parent { return }
+        let diff = next.amount
+        for child in children(row.id)? {
+            let updated = child.clone()
+            updated.account = next.account.clone()
+            updated.date = next.date
+            updated.reconciled = next.reconciled
+            updated.cleared = next.cleared
+            if child.payee == row.payee { updated.payee = next.payee.clone() }
+            edit_row(mut edits, book, child, updated)?
+            diff = checked_amount(diff - checked_amount(child.amount)?)?
+        }
+        if next.amount != row.amount { put(mut edits, "transactions", row.id, "error", split_error(diff)) }
+        return
+    }
+    if row.is_child || row.starting_balance_flag { fail .InvalidSplit }
+    if row.is_parent { for child in children(row.id)? { remove_entry(mut edits, child)? } }
+    if replacement is .Set(parts) && !parts.is_empty() {
+        let input = ImportTransaction { date: date_text(next.date)?, amount: next.amount, payee: next.payee.clone(),
+            category: next.category.clone(), cleared: .Some(next.cleared), reconciled: next.reconciled, subtransactions: parts.clone() }
+        let ids = Vec.new<str>()
+        add_parts(mut edits, book, row.id, input, true, mut ids)?
+    } else if row.is_parent {
+        put(mut edits, "transactions", row.id, "isParent", .Bool(false))
+        put(mut edits, "transactions", row.id, "error", .Null)
+    }
+}
+
+pub fn Budget.update_transaction(budget: Budget, id: str, fields: TransactionPatch)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError, std.os.Errno } {
+    provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
+        mutate(budget, |mut edits: Changes| {
+            let row = entry_by_id(id)?
+            if fields.account is .Clear || fields.date is .Clear || fields.amount is .Clear ||
+                fields.cleared is .Clear || fields.reconciled is .Clear { fail .InvalidField }
+            let next = row.clone()
+            if fields.account is .Set(value) { next.account = value.clone() }
+            if fields.date is .Set(value) { next.date = date_repr(value)? }
+            if fields.amount is .Set(value) { next.amount = checked_amount(value)? }
+            if fields.cleared is .Set(value) { next.cleared = value }
+            if fields.reconciled is .Set(value) { next.reconciled = value }
+            if row.is_child && (row.account != next.account || row.date != next.date ||
+                row.cleared != next.cleared || row.reconciled != next.reconciled) { fail .InvalidSplit }
+            let book = catalog(next.account)?
+            fields.payee.clone().apply(mut next.payee)
+            fields.category.clone().apply(mut next.category)
+            fields.schedule.clone().apply(mut next.schedule)
+            fields.notes.clone().apply(mut next.notes)
+            next.payee = reference(book, next.payee, .Payee)?
+            next.category = reference(book, next.category, .Category)?
+            if fields.schedule is .Set(schedule) { require_row("schedules", schedule)? }
+            if fields.subtransactions is .Set(parts) { next.is_parent = !parts.is_empty() }
+            if fields.subtransactions is .Clear { next.is_parent = false }
+            if row.is_child && next.amount != row.amount { update_total(mut edits, row, .Some(next.amount))? }
+            edit_row(mut edits, book, row, next)?
+            edit_split(mut edits, book, row, next, fields.subtransactions)?
+            apply_patch(mut edits, "transactions", id, "financial_id", fields.imported_id, true)?
+            apply_patch(mut edits, "transactions", id, "imported_description", fields.imported_payee, true)?
+            apply_patch(mut edits, "transactions", id, "sort_order", fields.sort_order, true)?
+            apply_patch(mut edits, "transactions", id, "raw_synced_data", fields.raw_synced_data, true)?
+        })?
+    }
+}

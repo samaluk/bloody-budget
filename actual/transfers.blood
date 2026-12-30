@@ -1,12 +1,22 @@
 namespace actual
 
 priv fn pair_transfer(mut edits: Changes, source: str, id: str, target: str, input: ImportTransaction, order: i64)
-    needs { sql.Db, std.sys.Random } fails { Error, sql.Error, std.os.Errno } {
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.os.Errno } {
     if target == source { fail .ProtectedTransfer }
     let other = std.Uuid.v4()?.text()
     let mirror = ImportTransaction {
         date: input.date.clone(), amount: -checked_amount(input.amount)?, payee: .Some(transfer_payee(source)?),
         notes: input.notes.clone(), schedule: input.schedule.clone(), cleared: .Some(false),
+    }
+    let book = catalog(target)?
+    let rules = ranked_rules(book)?
+    let applied = mirror.clone()
+    let _ = run_rules(mut applied, mut book, rules)?
+    mirror.notes = applied.notes
+    mirror.cleared = applied.cleared
+    if applied.schedule.is_some() && applied.schedule != input.schedule {
+        mirror.schedule = applied.schedule
+        optional_text(mut edits, id, "schedule", mirror.schedule)
     }
     insert_entry(mut edits, other, target, mirror, order)?
     put(mut edits, "transactions", id, "transferred_id", sql.text(other))
@@ -23,4 +33,41 @@ priv fn same_budget(source: str, target: str) -> bool needs { sql.Db } fails { s
 priv fn detach(mut edits: Changes, id: str) {
     put(mut edits, "transactions", id, "description", .Null)
     put(mut edits, "transactions", id, "transferred_id", .Null)
+}
+
+priv fn remove_transfer(mut edits: Changes, row: Entry) needs { sql.Db } fails { Error, sql.Error } {
+    let .Some(id) = row.transfer_id else { return }
+    let other = entry_by_id(id)?
+    if other.transfer_id != .Some(row.id.clone()) { fail .ProtectedTransfer }
+    if other.is_child { detach(mut edits, id) }
+    else { put(mut edits, "transactions", id, "tombstone", .Bool(true)) }
+    put(mut edits, "transactions", row.id, "transferred_id", .Null)
+}
+
+priv fn edit_transfer(mut edits: Changes, book: Catalog, row: Entry, next: Entry)
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.os.Errno } {
+    let target = book.transfers.lookup(next.payee ?? "")
+    if target.is_none() || next.is_parent { return remove_transfer(mut edits, row)? }
+    let .Some(account) = target else { fail .ProtectedTransfer }
+    if account == book.account { fail .ProtectedTransfer }
+    let .Some(id) = row.transfer_id else {
+        let input = ImportTransaction { amount: next.amount, date: date_text(next.date)?, notes: next.notes.clone(),
+            schedule: next.schedule.clone(), category: next.category.clone() }
+        return pair_transfer(mut edits, book.account, row.id, account, input, std.sys.Clock.wall().ns / 1_000_000)?
+    }
+    let pair = entry_by_id(id)?
+    if pair.transfer_id != .Some(row.id.clone()) || pair.is_parent { fail .ProtectedTransfer }
+    if pair.is_child {
+        if pair.account != account { fail .ProtectedTransfer }
+        if pair.amount != -next.amount { update_total(mut edits, pair, .Some(-next.amount))? }
+    }
+    changed(mut edits, id, "acct", pair.account, account)?
+    changed(mut edits, id, "description", pair.payee, .Some(transfer_payee(next.account)?))?
+    changed(mut edits, id, "amount", pair.amount, -checked_amount(next.amount)?)?
+    changed(mut edits, id, "notes", pair.notes, next.notes)?
+    changed(mut edits, id, "schedule", pair.schedule, next.schedule)?
+    if same_budget(book.account, account)? {
+        if pair.category.is_some() { put(mut edits, "transactions", id, "category", .Null) }
+        if next.category.is_some() { put(mut edits, "transactions", row.id, "category", .Null) }
+    }
 }

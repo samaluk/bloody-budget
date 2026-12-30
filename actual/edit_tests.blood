@@ -1,0 +1,92 @@
+namespace actual
+
+test "split edits propagate parent fields, expose the remaining amount and remove the last child cleanly" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let budget = fixture(temp.path())?
+        let ids = budget.add_transactions("one", [ImportTransaction { date: "2026-05-31", amount: -500,
+            payee_name: .Some("Shop"), notes: .Some("Keep"), cleared: .Some(false) }])?
+        budget.update_transaction(ids[0], .{ subtransactions: .Set([Split { amount: -200 }, Split { amount: -300 }]) })?
+        let promoted = budget.import_transactions("one", [ImportTransaction {
+            date: "2026-06-01", amount: -500, imported_id: .Some("bank"), cleared: .Some(true),
+        }], update_dates: true)?
+        assert promoted.updated.len() == 3
+        let parent = budget.get_transactions("one", "2026-06-01", "2026-06-01")?[0]
+        assert parent.is_parent && parent.error.is_none() && parent.notes == .Some("Keep")
+        assert parent.subtransactions.len() == 2 && parent.subtransactions[0].amount == -200
+        let decoded = std.json.decode<Transaction>(std.json.encode(parent))?
+        assert decoded.subtransactions[0].parent_id == .Some(parent.id.clone())
+        for sub in parent.subtransactions { assert sub.payee == parent.payee && sub.cleared }
+        let child = parent.subtransactions[0].id.clone()
+        let blocked = try { budget.update_transaction(child, .{ date: .Set("2026-05-31") })?; false } catch {
+            Error.InvalidSplit => true, _ => ?,
+        }
+        assert blocked
+        budget.update_transaction(child, .{ amount: .Set(-175) })?
+        let changed = budget.get_transactions("one", "2026-06-01", "2026-06-01")?[0]
+        assert changed.error == .Some(std.json.Value.parse(r#"{"type":"SplitTransactionError","version":1,"difference":-25}"#)?)
+        budget.update_transaction(parent.id, .{ amount: .Set(-475), notes: .Clear, reconciled: .Set(true) })?
+        let fixed = budget.get_transactions("one", "2026-06-01", "2026-06-01")?[0]
+        assert fixed.error.is_none() && fixed.notes.is_none() && fixed.subtransactions[1].reconciled
+        budget.delete_transaction(child)?
+        budget.delete_transaction(parent.subtransactions[1].id)?
+        let single = budget.get_transactions("one", "2026-06-01", "2026-06-01")?[0]
+        assert !single.is_parent && single.error.is_none() && single.amount == -475
+    }
+}
+
+test "transfers stay paired through amount changes, removal and deletion of a split" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let budget = fixture(temp.path())?
+        let id = budget.create_account(.{ name: "From" })?
+        let food = budget.create_category(.{ name: "Food", group_id: "group1" })?
+        let transfer = ImportTransaction { date: "2026-01-01", amount: -100, payee: .Some("transfer"), category: .Some(food) }
+        let ids = budget.add_transactions(id, [transfer], true)?
+        assert budget.get_transactions(id, "2026-01-01", "2026-01-01")?[0].category.is_none()
+        budget.update_transaction(ids[0], .{ amount: .Set(-175), notes: .Set("Top up") })?
+        let pair = budget.get_transactions("one", "2026-01-01", "2026-01-01")?[0]
+        assert pair.amount == 175 && !pair.cleared && pair.notes == .Some("Top up") && pair.transfer_id == .Some(ids[0].clone())
+        budget.update_transaction(ids[0], .{ payee: .Clear })?
+        assert budget.get_account_balance("one")? == 0 && budget.get_account_balance(id)? == -175
+        budget.update_transaction(ids[0], .{ subtransactions: .Set([
+            Split { payee: .Some("transfer"), amount: -100 }, Split { amount: -75 },
+        ]) })?
+        assert budget.get_account_balance("one")? == 100
+        budget.delete_transaction(ids[0])?
+        assert budget.get_account_balance("one")? == 0 && budget.get_account_balance(id)? == 0
+        let _ = budget.create_rule(.{
+            conditions: [RuleStep { op: "is", field: .Some("account"), value: .Str("one") }],
+            actions: [RuleStep { op: "set", field: .Some("notes"), value: .Str("Incoming") }],
+        })?
+        let manual = budget.add_transactions(id, [ImportTransaction { date: "2026-01-02", amount: -175 }])?
+        let matched = budget.import_transactions(id, [ImportTransaction { date: "2026-01-02", amount: -175,
+            payee: .Some("transfer"), imported_id: .Some("bank-transfer") }])?
+        assert matched.updated == manual && budget.get_account_balance("one")? == 175
+        assert budget.get_transactions("one", "2026-01-02", "2026-01-02")?[0].notes == .Some("Incoming")
+        assert budget.get_transactions(id, "2026-01-02", "2026-01-02")?[0].notes.is_none()
+    }
+}
+
+test "invalid input leaves both the change log and all pending payees untouched" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let budget = fixture(temp.path())?
+        let rejected = try {
+            let _ = budget.import_transactions("one", [
+                ImportTransaction { date: "2026-06-05", amount: -123, payee_name: .Some("New Shop") },
+                ImportTransaction { date: "2026-06-05", amount: 400, subtransactions: [Split { amount: 400, category: .Some("missing") }] },
+            ])?
+            false
+        } catch { Error.NotFound => true, _ => ? }
+        assert rejected && budget.get_payees()?.len() == 1 && budget.get_account_balance("one")? == 0
+        let invalid: Option<ImportResult> = try budget.import_transactions("one", [ImportTransaction { date: "2025-02-29" }])
+        assert invalid.is_none()
+        provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
+            assert sql"SELECT count(*) FROM messages_crdt".scalar<i64>()? == 0
+        }
+    }
+}

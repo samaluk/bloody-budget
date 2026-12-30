@@ -26,5 +26,6 @@ pub enum Error {
     UnsupportedRule,
     ProtectedTransfer,
     BalanceRemaining,
+    InvalidSplit,
     InvalidAmount,
 }
