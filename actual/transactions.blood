@@ -72,6 +72,7 @@ pub struct Transaction {
     pub schedule: Option<str>
     pub raw_synced_data: Option<str>
     pub error: Option<std.json.Value>
+    @std.Json(rename: "_unmatched", omit_empty) pub unmatched: Option<bool> = .None
     pub subtransactions: Vec<Transaction> = []
 }
 
@@ -118,27 +119,9 @@ priv fn transaction(move row: Entry) -> Transaction fails { Error } {
 
 pub fn Budget.get_transactions(budget: Budget, account: str, start_date: str, end_date: str) -> Vec<Transaction>
     needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error, std.sys.IoError } {
-    let start = date_repr(start_date)?
-    let end = date_repr(end_date)?
-    if end < start { fail .InvalidDate }
-    provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
-        let _ = cursor(budget)?
-        let rows = sql"SELECT * FROM v_transactions WHERE account = $account AND date BETWEEN $start AND $end
-            ORDER BY date DESC, starting_balance_flag, sort_order DESC, id".query_as<Entry>()?
-        let results = Vec.new<Transaction>()
-        let parents = Map.new<str, u64>()
-        for row in rows {
-            if row.is_child { continue }
-            if row.is_parent { parents.insert(row.id.clone(), results.len()) }
-            results.push(transaction(row.clone())?)
-        }
-        for row in rows {
-            if row.parent_id is .Some(parent) && parents.lookup(parent) is .Some(index) {
-                results[index].subtransactions.push(transaction(row.clone())?)
-            }
-        }
-        results
-    }
+    budget.query_transactions(TransactionQuery {
+        account: .Some(account.clone()), start: .Some(start_date.clone()), end: .Some(end_date.clone()), splits: .Grouped,
+    })?
 }
 
 priv const MAX_AMOUNT: i64 = 9_007_199_254_740_991

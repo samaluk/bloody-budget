@@ -100,6 +100,7 @@ Use integer amounts in the budget's smallest currency unit and ISO dates (`YYYY-
 | --- | --- |
 | Accounts | `get_accounts`, `create_account`, `update_account`, `close_account`, `reopen_account`, `delete_account`, `get_account_balance` |
 | Transactions | `get_transactions`, `add_transactions`, `import_transactions`, `update_transaction`, `delete_transaction` |
+| Transaction queries | `query_transactions`, `transaction_totals`, `group_transactions` |
 | Payees | `get_payees`, `create_payee`, `update_payee`, `merge_payees`, `delete_payee` |
 | Categories | `get_category_groups`, `get_categories`, `create_category`, `update_category`, `delete_category` |
 | Rules | `get_rules`, `create_rule`, `update_rule`, `delete_rule` |
@@ -128,8 +129,31 @@ In an envelope budget, positive balances roll forward automatically. A negative 
 
 Tracking budgets use separate allocations and only roll balances forward when carryover is enabled. Summary fields specific to envelopes, such as `to_budget`, are optional. Monthly JSON uses Actual's field names, including `categoryGroups` and `totalBudgeted`.
 
+### Typed transaction queries
+
+```blood
+let filter = actual.TransactionQuery {
+    account: .Some(account_id.clone()), start: .Some("2026-06-01"), end: .Some("2026-06-30"),
+    cleared: .Some(true), max_amount: .Some(-1),
+}
+let purchases = budget.query_transactions(filter, .{ order: .AmountAsc, limit: .Some(20) })?
+let totals = budget.transaction_totals(filter)?
+let categories = budget.group_transactions(.Category, filter)?
+```
+
+This is a typed subset of ActualQL for live transactions. Filters combine with AND and bind values as SQLite parameters. The default order is Actual's ledger order. Explicit date and amount sorts break ties by ID. Group by account, payee, category, month or date to get counts and sums in ascending key order. Totals use the whole filter, independent of row pagination.
+
+| `splits` | Rows | Totals |
+| --- | --- | --- |
+| `.Inline` (default) | Individual parts replace their parent | Each part once |
+| `.None` | Parents without their parts | Each parent once |
+| `.Grouped` | Whole purchases with nested parts. A match on one part includes its siblings and marks unmatched rows. | Same as inline |
+| `.All` | Parents and parts as separate rows | Includes both, so a split counts twice |
+
+Arbitrary ActualQL expressions, joins and user-supplied SQL are outside this interface.
+
 ## Scope
 
 Use synthetic loopback data while the project is experimental. The cache holds plaintext financial data. The tests cover the schema produced by Actual 26.12.0. The library adds its own cache tables and does not migrate arbitrary historical Actual schemas. Encrypted budgets are rejected. Blood's TLS implementation is experimental and unaudited.
 
-Typed queries, the CLI, performance benchmarks and encrypted budgets are planned separately. This library does not manage bank connections.
+The CLI, performance benchmarks and encrypted budgets are planned separately. This library does not manage bank connections.

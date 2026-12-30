@@ -1,0 +1,72 @@
+namespace actual
+
+test "typed queries match whole splits by any part and paginate after grouping" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let budget = fixture(temp.path())?
+        let food = budget.create_category(.{ name: "Food", group_id: "group1" })?
+        let shop = budget.create_payee("Store")?
+        let rows: Vec<ImportTransaction> = [
+            .{ date: "2026-01-01", amount: 500, reconciled: true },
+            .{ date: "2026-01-02", amount: -300, subtransactions: [
+                .{ amount: -225, category: .Some(food.clone()), payee: .Some(shop.clone()) },
+                .{ amount: -75 },
+            ] },
+            .{ date: "2026-02-28", amount: -5, cleared: .Some(false), imported_id: .Some("foo' OR 1=1 --") },
+        ]
+        let ids = budget.add_transactions("one", rows)?
+        let flat = budget.query_transactions()?
+        assert [t.id.clone() for t in flat] == [ids[4].clone(), ids[2].clone(), ids[3].clone(), ids[0].clone()]
+        let grouped = budget.query_transactions(.{ splits: .Grouped }, .{ limit: .Some(1), offset: 1 })?
+        assert grouped.len() == 1 && grouped[0].id == ids[1] && grouped[0].subtransactions.len() == 2
+        assert grouped[0].subtransactions[1].unmatched.is_none()
+        let query = TransactionQuery { splits: .Grouped, category: .Some(food), payee: .Some(shop) }
+        let matches = budget.query_transactions(query)?
+        assert matches.len() == 1 && matches[0].id == ids[1] && matches[0].unmatched == .Some(true)
+        assert matches[0].subtransactions[0].unmatched.is_none() && matches[0].subtransactions[1].unmatched == .Some(true)
+        assert budget.transaction_totals(query)? == TransactionTotals { count: 1, total: -225 }
+        assert budget.transaction_totals()? == TransactionTotals { count: 4, total: 195 }
+        assert budget.transaction_totals(.{ splits: .None })? == TransactionTotals { count: 3, total: 195 }
+        assert budget.transaction_totals(.{ splits: .All })? == TransactionTotals { count: 5, total: -105 }
+        let found = budget.query_transactions(.{ imported_id: .Some("foo' OR 1=1 --"), cleared: .Some(false) })?
+        assert found.len() == 1 && found[0].id == ids[4]
+        let exact = budget.query_transactions(.{ start: .Some("2026-01-01"), end: .Some("2026-01-01"), reconciled: .Some(true) })?
+        assert exact.len() == 1 && exact[0].amount == 500
+        let range = budget.query_transactions(.{ min_amount: .Some(-100), max_amount: .Some(0) }, .{ order: .AmountAsc })?
+        assert range.len() == 2 && range[0].amount == -75 && range[1].amount == -5
+        let buckets = budget.group_transactions(.Month)?
+        assert buckets.len() == 2 && buckets[0] == TransactionBucket { key: .Some("2026-01"), count: 3, total: 200 }
+        assert buckets[1] == TransactionBucket { key: .Some("2026-02"), count: 1, total: -5 }
+        let dates = budget.group_transactions(.Date)?
+        assert dates[1].key == .Some("2026-01-02") && dates[1].total == -300
+        let by_category = budget.group_transactions(.Category)?
+        assert by_category.len() == 2 && by_category[0].key.is_none() && by_category[0].count == 3
+        assert budget.query_transactions(.{}, .{ limit: .Some(0) })?.is_empty()
+        assert budget.transaction_totals(.{ account: .Some("missing") })? == TransactionTotals { count: 0, total: 0 }
+        budget.delete_transaction(ids[1])?
+        assert budget.query_transactions(query)?.is_empty()
+        assert budget.query_transactions(.{ splits: .All })?.len() == 2
+    }
+}
+
+test "typed queries reject unknown filters, invalid dates and inverted intervals" {
+    let parsed = std.json.decode<TransactionQuery>(r#"{"splits":"none","uncategorized":true,"amount":-75}"#)?
+    assert parsed.splits == .None && parsed.uncategorized == .Some(true) && parsed.amount == .Some(-75)
+    for invalid in [r#"{"amount":0.2}"#, r#"{"cleard":true}"#, r#"{"splits":"other"}"#, r#"{"sql":"select 1"}"#] {
+        let result: Option<TransactionQuery> = try std.json.decode<TransactionQuery>(invalid)
+        assert result.is_none()
+    }
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let budget = fixture(temp.path())?
+        let invalid = try { let _ = budget.query_transactions(.{ start: .Some("2026-02-29") })?; false }
+            catch { Error.InvalidDate => true, _ => ? }
+        let dates = try { let _ = budget.get_transactions("one", "2026-01-02", "2026-01-01")?; false }
+            catch { Error.InvalidDate => true, _ => ? }
+        let amounts = try { let _ = budget.transaction_totals(.{ min_amount: .Some(10), max_amount: .Some(9) })?; false }
+            catch { Error.InvalidAmount => true, _ => ? }
+        assert invalid && dates && amounts
+    }
+}
