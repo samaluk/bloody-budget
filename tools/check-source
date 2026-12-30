@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+
+others=$(find actual -type f ! -name '*.blood')
+if [ -n "$others" ]; then
+    printf 'Only Blood source belongs in the library. Found\n%s\n' "$others" >&2
+    exit 1
+fi
+
+forbidden='std\.(Unsafe|ffi|os\.(Libc|exec|spawn)|sys\.(Process|ProcSys|command|spawn))|extern[[:space:]]+service|allow_ffi|ffi:|sql\.unsafe_raw|\.cast_[a-z0-9_]+\(|@(allow|suppress)\(|(^|[^:])//|/\*'
+if grep -rnE "$forbidden" actual workspace.blood; then
+    printf '%s\n' 'Remove the escape hatch or source comment above.' >&2
+    exit 1
+else
+    [ "$?" = 1 ]
+fi

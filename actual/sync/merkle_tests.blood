@@ -1,0 +1,41 @@
+namespace actual
+
+test "Actual CRDT signed Murmur3 vectors and the first divergent minute" {
+    assert murmur3(EPOCH) == -115609579
+    assert murmur3(FIRST) == 217018868
+    assert murmur3(SECOND) == -1898289335
+    let local = Trie {}
+    insert_stamp(mut local, parse_stamp(FIRST)?)
+    insert_stamp(mut local, parse_stamp(THIRD)?)
+    let remote = local.clone()
+    insert_stamp(mut remote, parse_stamp(SECOND)?)
+    assert remote.nodes[0].hash == 83040529
+    assert difference(local, remote) == .Some(1767323040000)
+    assert difference(Trie {}, remote) == .Some(0)
+    let text = ""
+    append_trie(mut text, remote, 0)
+    let decoded = parse_trie(std.json.Value.parse(text)?)?
+    assert difference(local, decoded) == .Some(1767323040000)
+    assert difference(remote, decoded).is_none()
+}
+
+test "pruning retains the two newest branches and the complete parent hash" {
+    let tree = parse_trie(std.json.Value.parse(r#"{"hash":7,"0":{"hash":1},"1":{"hash":2},"2":{"hash":4}}"#)?)?
+    let remote = parse_trie(std.json.Value.parse(r#"{"hash":11,"1":{"hash":2},"2":{"hash":8}}"#)?)?
+    assert difference(tree, remote) == .Some(0)
+    prune(mut tree, 0)
+    assert difference(tree, remote) == .Some(1721868840000)
+    let encoded = ""
+    append_trie(mut encoded, tree, 0)
+    assert encoded == r#"{"hash":7,"1":{"hash":2},"2":{"hash":4}}"#
+}
+
+test "empty server receipts are valid but corrupt tries cannot acknowledge a write" {
+    assert difference(parse_trie(std.json.Value.parse("{}")?)?, Trie {}).is_none()
+    let cases: Vec<str> = ["null", "[]", r#"{"hash":"0"}"#, r#"{"hash":2147483648}"#,
+        r#"{"hash":1,"0":{}}"#, r#"{"hash":1,"3":{"hash":1}}"#, r#"{"hash":1,"hash":2}"#]
+    for value in cases {
+        let result: Option<Trie> = try parse_trie(std.json.Value.parse(value)?)
+        assert result.is_none()
+    }
+}

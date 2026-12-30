@@ -1,0 +1,21 @@
+namespace actual
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    InvalidConfiguration,
+    Authentication,
+    Transport,
+    Http { status: u16 },
+    InvalidResponse,
+    InvalidCache,
+    InvalidArchive,
+    TimestampCollision,
+    BudgetNotFound,
+    InvalidTimestamp,
+    ClockDrift,
+    CounterOverflow,
+    InvalidMessage,
+    InvalidMerkle,
+    EncryptedBudget,
+    OutOfSync,
+}

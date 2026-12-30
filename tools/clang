@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+
+prefix=$(dirname "$(dirname "$(command -v clang)")")
+sysroot="$prefix/$(uname -m)-conda-linux-gnu/sysroot"
+if [ -d "$sysroot" ]; then
+    exec clang --sysroot="$sysroot" "$@"
+fi
+exec clang "$@"

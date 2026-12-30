@@ -1,0 +1,106 @@
+namespace actual
+
+priv const MAX_RESPONSE: u64 = 128 * 1024 * 1024
+priv const BATCH_BYTES: u64 = 4 * 1024 * 1024
+
+@derive(Eq, sql.Row)
+priv struct Message {
+    priv timestamp: str
+    priv dataset: str
+    priv row: str
+    priv column: str
+    priv value: str
+}
+
+priv struct Receipt {
+    priv messages: Vec<Message>
+    priv trie: Trie
+}
+
+priv fn request_bytes(file: str, group: str, since: str, messages: [Message]) -> Vec<u8> {
+    let packet = proto.Writer.new()
+    let envelope = proto.Writer.new()
+    let content = proto.Writer.new()
+    for msg in messages {
+        content.clear()
+        content.string(1, msg.dataset)
+        content.string(2, msg.row)
+        content.string(3, msg.column)
+        content.string(4, msg.value)
+        envelope.clear()
+        envelope.string(1, msg.timestamp)
+        envelope.bytes(3, content.view_of())
+        packet.message(1, envelope.view_of())
+    }
+    packet.string(2, file)
+    packet.string(3, group)
+    packet.string(6, since)
+    packet.finish()
+}
+
+priv fn batch_end(messages: [Message], start: u64, limit: u64) -> u64 {
+    let size = 0u64
+    let end = start
+    while end < messages.len() {
+        let msg = messages[end]
+        let bytes = msg.dataset.len() + msg.row.len() + msg.column.len() + msg.value.len() + 100
+        if end > start && size + bytes > limit { break }
+        end += 1
+        size += bytes
+    }
+    end
+}
+
+priv fn decode_message(data: [u8], mut envelope: proto.Reader) -> Message fails { proto.Error, Error } {
+    let stamp = ""
+    let content: Option<proto.Reader> = .None
+    while envelope.next(data)? is .Some(field) {
+        match field.number() {
+            1 => stamp = envelope.string(data, field)?,
+            2 => if envelope.bool(data, field)? { fail .EncryptedBudget },
+            3 => content = .Some(envelope.child(data, field)?),
+            _ => {},
+        }
+    }
+    let .Some(reader) = content else { fail .InvalidMessage }
+    let _ = parse_stamp(stamp)?
+    let msg = Message { timestamp: stamp, dataset: "", row: "", column: "", value: "" }
+    while reader.next(data)? is .Some(field) {
+        match field.number() {
+            1 => msg.dataset = reader.string(data, field)?,
+            2 => msg.row = reader.string(data, field)?,
+            3 => msg.column = reader.string(data, field)?,
+            4 => msg.value = reader.string(data, field)?,
+            _ => {},
+        }
+    }
+    if msg.dataset.is_empty() || msg.row.is_empty() || msg.column.is_empty() || msg.value.is_empty() {
+        fail .InvalidMessage
+    }
+    msg
+}
+
+priv fn unpack(data: [u8]) -> Receipt fails { proto.Error, Error } {
+    let reader = proto.Reader.new(data, max_message_bytes: MAX_RESPONSE)?
+    let messages = Vec.new<Message>()
+    let merkle = ""
+    while reader.next(data)? is .Some(field) {
+        match field.number() {
+            1 => {
+                let envelope = reader.child(data, field)?
+                messages.push(decode_message(data, mut envelope)?)
+            },
+            2 => merkle = reader.string(data, field)?,
+            _ => {},
+        }
+    }
+    let tree = try { std.json.Value.parse(merkle)? } catch { std.json.Bad { .. } => fail .InvalidMerkle }
+    Receipt { messages, trie: parse_trie(tree)? }
+}
+
+priv fn decode_receipt(data: [u8]) -> Receipt fails { Error } {
+    try { unpack(data)? } catch {
+        proto.Error { .. } => fail .InvalidMessage,
+        _ => ?,
+    }
+}
