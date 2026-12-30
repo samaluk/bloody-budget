@@ -11,6 +11,8 @@ import { buffer } from 'node:stream/consumers'
 import * as api from '@actual-app/api'
 import { create, fromBinary, merkle, MessageSchema, SyncRequestSchema, SyncResponseSchema, Timestamp, toBinary } from '@actual-app/crdt'
 
+import { seedRules, verifyApi } from './api.mjs'
+
 const workspace = resolve(import.meta.dirname, '..')
 const lockfile = join(workspace, 'package.lock')
 const locked = await readFile(lockfile)
@@ -22,6 +24,7 @@ const password = randomBytes(24).toString('hex')
 const host = '127.0.0.1'
 const logs = []
 const paths = new Set(['/account/login', '/sync/list-user-files', '/sync/download-user-file', '/sync/sync'])
+const checkingApi = process.argv.includes('--api')
 const recovery = process.argv.includes('--recovery')
 let dropped = false
 let imported
@@ -94,7 +97,7 @@ function observer(url) {
   })
 }
 
-async function verifyCache(directory, phase) {
+async function verifyCache(directory, phase, expectedRows) {
   const entries = await readdir(directory, { withFileTypes: true })
   const budgets = entries.filter(entry => entry.isDirectory())
   assert.equal(budgets.length, 1)
@@ -105,7 +108,7 @@ async function verifyCache(directory, phase) {
   const db = new DatabaseSync(path, { readOnly: true })
   try {
     assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check, 'ok')
-    assert.equal(db.prepare('SELECT count(*) AS n FROM v_transactions').get().n, 1)
+    assert.equal(db.prepare('SELECT count(*) AS n FROM v_transactions').get().n, expectedRows)
     assert.equal(db.prepare("SELECT value FROM bb_prefs WHERE id = 'budgetName'").get().value, 'Fixture')
     const { clock } = db.prepare('SELECT clock FROM messages_clock').get()
     const { since } = db.prepare('SELECT since FROM bb_sync').get()
@@ -120,8 +123,8 @@ async function verifyCache(directory, phase) {
   }
 }
 
-async function native(port, group, phase) {
-  const returning = phase === 'resume' || phase === 'repair'
+async function native(port, group, phase, expectedRows = 1) {
+  const returning = !['import', 'interrupt', 'api-create'].includes(phase)
   const trial = { port, password, group, phase, directory: join(root, 'blood') }
   const test = spawn('blood', ['--frozen', 'test', '--tag', 'oracle', '--show-output'], {
     cwd: workspace,
@@ -132,11 +135,17 @@ async function native(port, group, phase) {
   const [code] = await once(test, 'exit')
   activeTest = undefined
   assert.equal(code, 0, 'Blood rehearsal failed')
-  await verifyCache(trial.directory, phase)
+  await verifyCache(trial.directory, phase, expectedRows)
   const calls = logs.splice(0)
   const downloads = calls.filter(call => call.path === '/sync/download-user-file')
   assert.equal(downloads.length, returning ? 0 : 1)
   const syncs = calls.filter(call => call.path === '/sync/sync')
+  if (checkingApi) {
+    assert.ok(syncs.some(call => call.sent > 0))
+    assert.deepEqual([syncs.at(-1).sent, syncs.at(-1).received], [0, 0])
+    console.log(`${phase} · ${downloads.length} ZIP · ${syncs.reduce((n, call) => n + call.sent, 0)} sent · idle sync 0/0`)
+    return
+  }
   assert.ok(imported?.length === 7)
   if (phase === 'interrupt') {
     assert.deepEqual(syncs.map(call => [call.sent, call.received]), [[0, 1], [7, 0]])
@@ -194,12 +203,21 @@ async function verify(url, port) {
   const { id, group, file } = await fixture(url, 'author', async lib => {
     assert.deepEqual(await lib.send('create-budget', { budgetName: 'Fixture', avoidUpload: true }), {})
     const id = await api.createAccount({ name: 'Checking' })
+    if (checkingApi) await seedRules()
     assert.deepEqual(await lib.send('upload-budget', {}), {})
     const remote = (await api.getBudgets()).find(file => file.state === 'remote')
     await api.updateAccount(id, { name: 'Everyday' })
     await api.sync()
     return { id, group: remote.groupId, file: remote.cloudFileId }
   })
+  if (checkingApi) {
+    const run = (phase, rows) => native(port, group, phase, rows)
+    const visit = (directory, action) => fixture(url, directory, async () => {
+      await api.downloadBudget(group)
+      await action()
+    })
+    return verifyApi(run, visit, id)
+  }
   await native(port, group, recovery ? 'interrupt' : 'import')
   await fixture(url, 'reader', async () => {
     await api.downloadBudget(group)

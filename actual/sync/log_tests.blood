@@ -8,8 +8,31 @@ priv const SAMPLE_SCHEMA: str = "CREATE TABLE messages_crdt(
     CREATE TABLE messages_pending(dataset TEXT, row TEXT, column TEXT, timestamp TEXT, value TEXT, PRIMARY KEY(dataset,row,column));
     CREATE TABLE accounts(id TEXT PRIMARY KEY, name TEXT, tombstone INTEGER DEFAULT 0,
         closed INTEGER DEFAULT 0, offbudget INTEGER DEFAULT 0, balance_current INTEGER, account_group_id TEXT, sort_order REAL);
-    CREATE TABLE transactions(id TEXT PRIMARY KEY, acct TEXT, amount INTEGER, date INTEGER, sort_order,
-        financial_id TEXT, imported_description TEXT, cleared INTEGER DEFAULT 0, tombstone INTEGER DEFAULT 0, notes TEXT);"
+    CREATE TABLE account_groups(id TEXT PRIMARY KEY, tombstone INTEGER DEFAULT 0);
+    CREATE TABLE payees(id TEXT PRIMARY KEY, name TEXT, transfer_acct TEXT, tombstone INTEGER DEFAULT 0);
+    CREATE TABLE payee_mapping(id TEXT PRIMARY KEY, targetId TEXT);
+    CREATE TABLE categories(id TEXT PRIMARY KEY, name TEXT, cat_group TEXT, sort_order REAL, is_income INTEGER DEFAULT 0,
+        hidden INTEGER DEFAULT 0, tombstone INTEGER DEFAULT 0);
+    CREATE TABLE category_mapping(id TEXT PRIMARY KEY, transferId TEXT);
+    CREATE TABLE category_groups(id TEXT PRIMARY KEY, name TEXT, is_income INTEGER DEFAULT 0, sort_order REAL,
+        hidden INTEGER DEFAULT 0, tombstone INTEGER DEFAULT 0);
+    CREATE TABLE preferences(id TEXT PRIMARY KEY, value TEXT);
+    CREATE TABLE rules(id TEXT PRIMARY KEY, stage TEXT, conditions TEXT, actions TEXT,
+        conditions_op TEXT DEFAULT 'and', tombstone INTEGER DEFAULT 0);
+    CREATE TABLE schedules(id TEXT PRIMARY KEY, rule TEXT, completed INTEGER DEFAULT 0, tombstone INTEGER DEFAULT 0);
+    CREATE TABLE transactions(id TEXT PRIMARY KEY, acct TEXT, amount INTEGER, date INTEGER, sort_order REAL,
+        financial_id TEXT, imported_description TEXT, cleared INTEGER DEFAULT 1, tombstone INTEGER DEFAULT 0,
+        notes TEXT, description TEXT, category TEXT, schedule TEXT, reconciled INTEGER DEFAULT 0, transferred_id TEXT,
+        isParent INTEGER DEFAULT 0, isChild INTEGER DEFAULT 0, parent_id TEXT, starting_balance_flag INTEGER DEFAULT 0,
+        raw_synced_data TEXT, error TEXT);
+    CREATE VIEW v_transactions_internal AS
+        SELECT t.id, t.acct AS account, t.date, t.amount, t.notes, pm.targetId AS payee, cm.transferId AS category,
+            t.financial_id AS imported_id, t.imported_description AS imported_payee, t.cleared, t.reconciled,
+            t.sort_order, t.isParent AS is_parent, t.isChild AS is_child, t.parent_id, t.starting_balance_flag,
+            t.transferred_id AS transfer_id, t.schedule, t.raw_synced_data, t.error, t.tombstone
+        FROM transactions t LEFT JOIN payee_mapping pm ON pm.id = t.description
+        LEFT JOIN category_mapping cm ON cm.id = t.category WHERE t.date IS NOT NULL AND t.acct IS NOT NULL;
+    CREATE VIEW v_transactions AS SELECT * FROM v_transactions_internal WHERE tombstone = 0;"
 
 priv fn prepare_log() needs { sql.Db } fails { sql.Error, Error } {
     sql.exec_script(SAMPLE_SCHEMA)?

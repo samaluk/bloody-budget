@@ -1,0 +1,171 @@
+namespace actual
+
+priv fn option(step: RuleStep, name: str) -> std.json.Value {
+    if step.options is .Some(opts) && opts.get_view(name) is .Some(value) { return value.to_owned() }
+    .Null
+}
+
+priv fn rule_text(value: std.json.Value) -> str fails { Error } {
+    let .Some(text) = value.as_str() else { fail .InvalidRule }
+    text
+}
+
+priv fn rule_number(value: std.json.Value, date: bool) -> i64 fails { Error } {
+    if date { return day(rule_text(value)?)? }
+    let .Some(number) = value.as_i64() else { fail .InvalidRule }
+    checked_amount(number)?
+}
+
+priv fn compare_number(actual: i64, term: RuleStep, date: bool) -> bool fails { Error } {
+    let value = actual
+    if !date && option(term, "outflow").as_bool() == .Some(true) {
+        if value > 0 { return false }
+        value = -value
+    } else if !date && option(term, "inflow").as_bool() == .Some(true) && value < 0 { return false }
+    if term.op == "isbetween" {
+        let .Some(left) = term.value.get_view("num1") else { fail .InvalidRule }
+        let .Some(right) = term.value.get_view("num2") else { fail .InvalidRule }
+        let a = rule_number(left, date)?
+        let b = rule_number(right, date)?
+        return value >= std.num.min(a,b) && value <= std.num.max(a,b)
+    }
+    let target = rule_number(term.value, date)?
+    match term.op {
+        "is" => value == target,
+        "isapprox" => {
+            let delta = if date { 2 } else { (target.abs() * 75 + 500) / 1000 }
+            (value - target).abs() <= delta
+        },
+        "gt" => value > target,
+        "gte" => value >= target,
+        "lt" => value < target,
+        "lte" => value <= target,
+        _ => fail .InvalidRule,
+    }
+}
+
+priv fn has_tags(text: str, tags: str, any: bool) -> bool {
+    let seen = Set.new<str>()
+    let clean = text.replace("\t", " ").replace("\n", " ").replace("\r", " ")
+    for word in clean.split(" ") {
+        if word.starts_with("#") && !word.starts_with("##") {
+            for tag in word.split("#") { if !tag.is_empty() { let _ = seen.insert(tag.clone()) } }
+        }
+    }
+    let count = 0u64
+    for tag in tags.replace("#", " ").split(" ") {
+        if tag.is_empty() { continue }
+        count += 1
+        if seen.contains(tag) == any { return any }
+    }
+    count > 0 && !any
+}
+
+priv fn compile_pattern(text: str) -> regex.Matcher fails { Error } {
+    try { regex.Matcher.compile(text, .{})? } catch { _ => fail .InvalidRule }
+}
+
+priv fn compare_text(actual: Option<str>, term: RuleStep, patterns: Map<str, regex.Matcher>) -> bool fails { Error } {
+    if term.value.is_null() {
+        if term.op == "is" { return actual.is_none() }
+        if term.op == "isNot" { return actual.is_some() }
+        fail .InvalidRule
+    }
+    let .Some(text) = actual else { return term.op == "isNot" }
+    let lower = std.text.lower(text)
+    if term.op == "oneOf" || term.op == "notOneOf" {
+        if !term.value.is_array() { fail .InvalidRule }
+        for i in 0..term.value.len() {
+            let .Some(item) = term.value.at_view(i) else { fail .InvalidRule }
+            if std.text.lower(rule_text(item)?) == lower { return term.op == "oneOf" }
+        }
+        return term.op == "notOneOf"
+    }
+    let expected = std.text.lower(rule_text(term.value)?)
+    match term.op {
+        "is" => lower == expected,
+        "isNot" => lower != expected,
+        "contains" => lower.contains(expected),
+        "doesNotContain" => !lower.contains(expected),
+        "matches" => {
+            let .Some(pattern) = patterns.get_view(expected) else { fail .InvalidRule }
+            regex.is_match(pattern, lower)
+        },
+        "hasTags" | "hasAnyTag" => has_tags(lower, expected, term.op == "hasAnyTag"),
+        _ => fail .InvalidRule,
+    }
+}
+
+priv fn compare_date(date: str, term: RuleStep) -> bool fails { Error } {
+    if term.value.get_view("frequency").is_some() { return recurring_date(term, date)? }
+    if term.op == "is" && term.value.as_str_view() is .Some(prefix) && (prefix.len() == 4 || prefix.len() == 7) {
+        let _ = day(if prefix.len() == 4 { "$prefix-01-01" } else { "$prefix-01" })?
+        return date.starts_with(prefix)
+    }
+    compare_number(day(date)?, term, true)?
+}
+
+priv fn condition(term: RuleStep, entry: ImportTransaction, book: Catalog, rules: RuleSet) -> bool fails { Error } {
+    let .Some(field) = term.field else { fail .InvalidRule }
+    match field {
+        "amount" => compare_number(checked_amount(entry.amount)?, term, false)?,
+        "date" => compare_date(entry.date, term)?,
+        "account" if term.op == "offBudget" || term.op == "onBudget" => book.offbudget == (term.op == "offBudget"),
+        "account" => compare_text(.Some(book.account.clone()), term, rules.patterns)?,
+        "payee" => compare_text(entry.payee, term, rules.patterns)?,
+        "payee_name" => compare_text(.Some(book.payee_names.lookup(entry.payee ?? "") ?? ""), term, rules.patterns)?,
+        "category" => compare_text(entry.category, term, rules.patterns)?,
+        "category_group" => compare_text(book.groups.lookup(entry.category ?? ""), term, rules.patterns)?,
+        "imported_payee" => compare_text(.Some(entry.imported_payee.clone() ?? ""), term, rules.patterns)?,
+        "notes" => compare_text(.Some(entry.notes.clone() ?? ""), term, rules.patterns)?,
+        "cleared" | "reconciled" | "transfer" | "parent" => {
+            let .Some(value) = term.value.as_bool() else { fail .InvalidRule }
+            if term.op != "is" { fail .InvalidRule }
+            match field {
+                "cleared" => entry.cleared == .Some(value),
+                "reconciled" => entry.reconciled == value,
+                "transfer" => book.transfers.contains(entry.payee ?? "") == value,
+                _ => !entry.subtransactions.is_empty() == value,
+            }
+        },
+        _ => fail .UnsupportedRule,
+    }
+}
+
+priv fn matches_rule(rule: Rule, entry: ImportTransaction, book: Catalog, rules: RuleSet) -> bool fails { Error } {
+    let any = rule.conditions_op == "or"
+    if !any && rule.conditions_op != "and" { fail .InvalidRule }
+    for term in rule.conditions {
+        if condition(term, entry, book, rules)? == any { return any }
+    }
+    !any && !rule.conditions.is_empty()
+}
+
+priv fn validate_condition(term: RuleStep) fails { Error } {
+    let .Some(field) = term.field else { fail .InvalidRule }
+    match field {
+        "amount" => { let _ = compare_number(0, term, false)?; return },
+        "date" => { let _ = compare_date("2000-01-01", term)?; return },
+        "cleared" | "reconciled" | "parent" | "transfer" => {
+            if term.op != "is" || !term.value.is_bool() { fail .InvalidRule }
+            return
+        },
+        "account" if term.op == "onBudget" || term.op == "offBudget" => return,
+        "category" | "category_group" | "account" | "payee" | "notes" | "payee_name" | "imported_payee" => {},
+        _ => fail .InvalidRule,
+    }
+    if term.op == "oneOf" || term.op == "notOneOf" {
+        if field == "notes" || !term.value.is_array() { fail .InvalidRule }
+        for i in 0..term.value.len() {
+            if !(term.value.at_view(i) is .Some(item) && item.is_str()) { fail .InvalidRule }
+        }
+        return
+    }
+    if (term.op == "hasTags" || term.op == "hasAnyTag") && field != "notes" && field != "payee_name" { fail .InvalidRule }
+    if term.op != "is" && term.op != "isNot" && (term.value.as_str() ?? "").is_empty() { fail .InvalidRule }
+    if term.op == "matches" {
+        let _ = compile_pattern(std.text.lower(rule_text(term.value)?))?
+    } else {
+        let _ = compare_text(.Some(""), term, Map.new<str, regex.Matcher>())?
+    }
+}

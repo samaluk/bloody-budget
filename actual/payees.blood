@@ -1,0 +1,97 @@
+namespace actual
+
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct Payee {
+    pub id: str
+    pub name: str
+    pub transfer_acct: Option<str>
+}
+
+priv fn payees() -> Vec<Payee> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT p.id, COALESCE(a.name, p.name) AS name, p.transfer_acct FROM payees p
+        LEFT JOIN accounts a ON a.id = p.transfer_acct AND a.tombstone = 0
+        WHERE p.tombstone = 0 AND (p.transfer_acct IS NULL OR a.id IS NOT NULL)
+        ORDER BY p.transfer_acct IS NULL DESC, p.name COLLATE NOCASE, a.offbudget, a.sort_order".query_as<Payee>()?
+}
+
+pub fn Budget.get_payees(budget: Budget) -> Vec<Payee>
+    needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error, std.sys.IoError } {
+    provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
+        let _ = cursor(budget)?
+        payees()?
+    }
+}
+
+priv fn insert_payee(mut edits: Changes, id: str, name: str, transfer: Option<str>) {
+    put(mut edits, "payees", id, "name", sql.text(name))
+    if transfer is .Some(account) { put(mut edits, "payees", id, "transfer_acct", sql.text(account)) }
+    put(mut edits, "payee_mapping", id, "targetId", sql.text(id))
+}
+
+pub fn Budget.create_payee(budget: Budget, name: str) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError, std.os.Errno } {
+    provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
+        mutate(budget, |mut edits: Changes| -> str {
+            let id = std.Uuid.v4()?.text()
+            insert_payee(mut edits, id, name_of(name)?, .None)
+            id
+        })?
+    }
+}
+
+priv fn require_payee(id: str) needs { sql.Db } fails { Error, sql.Error } {
+    require_row("payees", id)?
+    if sql"SELECT transfer_acct FROM payees WHERE id = $id".scalar_opt<str>()?.is_some() { fail .ProtectedTransfer }
+}
+
+pub fn Budget.update_payee(budget: Budget, id: str, name: str)
+    needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error, std.sys.IoError } {
+    provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
+        mutate(budget, |mut edits: Changes| {
+            require_payee(id)?
+            put(mut edits, "payees", id, "name", .Text(name_of(name)?))
+        })?
+    }
+}
+
+pub fn Budget.delete_payee(budget: Budget, id: str)
+    needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error, std.sys.IoError } {
+    provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
+        mutate(budget, |mut edits: Changes| {
+            require_payee(id)?
+            put(mut edits, "payees", id, "tombstone", .Bool(true))
+        })?
+    }
+}
+
+@derive(sql.Row)
+priv struct Id { priv id: str }
+
+@derive(Copy)
+priv enum Mapping { Payee, Category }
+
+priv fn redirect(mut edits: Changes, kind: Mapping, id: str, target: str)
+    needs { sql.Db } fails { sql.Error, Error } {
+    if id == target { fail .InvalidField }
+    let (dataset, column) = match kind {
+        .Payee => ("payee_mapping", "targetId"),
+        .Category => ("category_mapping", "transferId"),
+    }
+    let refs = sql"SELECT id FROM ${sql.ident(dataset)} WHERE ${sql.ident(column)} = $id AND id <> $id".query_as<Id>()?
+    for alias in refs { put(mut edits, dataset, alias.id, column, sql.text(target)) }
+    put(mut edits, dataset, id, column, sql.text(target))
+}
+
+pub fn Budget.merge_payees(budget: Budget, target: str, ids: [str])
+    needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error, std.sys.IoError } {
+    provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
+        mutate(budget, |mut edits: Changes| {
+            require_payee(target)?
+            for id in ids {
+                require_payee(id)?
+                redirect(mut edits, .Payee, id, target)?
+                put(mut edits, "payees", id, "tombstone", .Bool(true))
+            }
+        })?
+    }
+}

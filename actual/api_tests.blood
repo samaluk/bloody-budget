@@ -1,0 +1,95 @@
+namespace actual
+
+priv fn create_entries(budget: Budget)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError, std.os.Errno } {
+    let account = budget.get_accounts()?[0].id.clone()
+    let group = budget.get_category_groups()?[0].id.clone()
+    let shop = budget.get_payees()?[0]
+    assert shop.name == "Bodega"
+    let coffee = budget.create_category(.{ name: "Coffee", group_id: group })?
+    let rule = budget.create_rule(.{
+        conditions: [RuleStep { field: .Some("payee"), op: "is", value: .Str(shop.id.clone()) }],
+        actions: [
+            RuleStep { op: "set", field: .Some("category"), value: .Str(coffee.clone()) },
+            RuleStep { op: "append-notes", value: .Str("Morning stop") },
+        ],
+    })?
+    assert !rule.id.is_empty() && budget.get_rules()?.len() == 2
+    let entries = [
+        ImportTransaction { date: "2026-06-05", amount: -1234, imported_id: .Some("bank-1"), payee_name: .Some(" CAFÉ ÑANDÚ ") },
+        ImportTransaction { date: "2026-06-05", amount: -1200, imported_id: .Some("bank-2"), payee_name: .Some("other shop") },
+    ]
+    let added = budget.import_transactions(account, entries)?
+    assert added.added.len() == 2 && added.updated.is_empty()
+    assert budget.import_transactions(account, entries)? == ImportResult { ignored: 2 }
+    let rows = budget.get_transactions(account, "2026-06-01", "2026-06-30")?
+    assert rows.len() == 2 && rows[0].category == .Some(coffee) && rows[0].notes == .Some("Morning stop")
+    assert rows[0].payee == .Some(shop.id.clone()) && rows[1].category.is_none()
+}
+
+priv fn exercise_api(budget: Budget, phase: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError, std.os.Errno } {
+    if phase == "api-create" { return create_entries(budget)? }
+    let accounts = budget.get_accounts()?
+    let daily = [a.id.clone() for a in accounts if a.name == "Daily" || a.name == "Everyday"][0].clone()
+    let month = budget.get_transactions(daily, "2026-06-01", "2026-06-30")?
+    let rows = [r.clone() for r in month if r.transfer_id.is_none()]
+    let payees = budget.get_payees()?
+    let categories = budget.get_categories()?
+    let rules = budget.get_rules()?
+    if phase == "api-edit" {
+        assert rows.len() == 3 && rows[0].reconciled && rows[2].is_parent
+        let result = budget.import_transactions(daily, [
+            ImportTransaction { date: "2026-06-05", amount: -1200, imported_id: .Some("bank-1"), imported_payee: .Some("Changed") },
+            ImportTransaction { date: "2026-06-04", amount: -900, imported_id: .Some("bank-3"), cleared: .Some(true) },
+        ], update_dates: true)?
+        assert result.protected == [rows[0].id.clone()] && result.updated.len() == 3 && result.added.is_empty()
+        let reserve = budget.create_account(.{ name: "Reserve", initial_balance: 4000 })?
+        budget.update_account(daily, .{ name: .Set("Daily") })?
+        let store = budget.create_payee("Corner Store")?
+        let .Some(other) = rows[1].payee else { fail Error.NotFound }
+        budget.update_payee(other, "Grocery")?
+        let .Some(coffee) = rows[0].category else { fail Error.NotFound }
+        budget.update_category(coffee, .{ name: .Set("Coffee beans"), hidden: .Set(true) })?
+        let pantry = budget.create_category(.{ name: "Pantry", group_id: categories[0].group_id.clone() })?
+        budget.update_transaction(rows[1].id, .{ amount: .Set(-1300), notes: .Set("Edited"), category: .Set(pantry.clone()) })?
+        let added = budget.add_transactions(reserve, [ImportTransaction {
+            date: "2026-06-03", amount: -500, payee: .Some(store),
+            subtransactions: [Split { amount: -300, category: .Some(pantry) }, Split { amount: -200, notes: .Some("Remainder") }],
+        }])?
+        assert added.len() == 3 && budget.get_account_balance(reserve)? == 3500
+        let rule = [r.clone() for r in rules if r.stage.is_none()][0].clone()
+        rule.stage = .Some("post")
+        rule.actions[1].value = .Str("Revised")
+        assert budget.update_rule(rule)? == rule
+        return
+    }
+    let reserve = [a.id.clone() for a in accounts if a.name == "Reserve"][0].clone()
+    match phase {
+        "api-merge" => {
+            budget.close_account(reserve, transfer_account_id: .Some(daily.clone()))?
+            let .Some(from) = rows[1].payee else { fail Error.NotFound }
+            let target = [p.id.clone() for p in payees if p.name == "Corner Store"][0]
+            budget.merge_payees(target, [from.clone()])?
+            let .Some(coffee) = rows[0].category else { fail Error.NotFound }
+            budget.delete_category(coffee, rows[1].category)?
+            let rule = [r.id.clone() for r in rules if r.stage == .Some("post")][0]
+            assert budget.delete_rule(rule)?
+        },
+        "api-reopen" => {
+            budget.reopen_account(reserve)?
+            let split = budget.get_transactions(reserve, "2026-06-03", "2026-06-03")?[0]
+            budget.delete_transaction(split.id)?
+            budget.delete_transaction(rows[1].id)?
+            let .Some(store) = rows[1].payee else { fail Error.NotFound }
+            budget.delete_payee(store)?
+            let .Some(pantry) = rows[1].category else { fail Error.NotFound }
+            budget.delete_category(pantry)?
+            let batch = [ImportTransaction { date: "2026-06-05", amount: -1300, imported_id: .Some("bank-2") }]
+            assert budget.import_transactions(daily, batch, reimport_deleted: .Some(false))?.ignored == 1
+            assert budget.import_transactions(daily, batch, reimport_deleted: .Some(true))?.added.len() == 1
+        },
+        "api-delete" => budget.delete_account(reserve)?,
+        _ => fail .InvalidConfiguration,
+    }
+}

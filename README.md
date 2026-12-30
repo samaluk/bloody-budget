@@ -1,6 +1,6 @@
 # Bloody Budget
 
-A headless Blood library for syncing [Actual Budget](https://actualbudget.org/) data. The first release in development supports password login, downloading an unencrypted budget, reading accounts and exchanging incremental changes. The library uses Blood's HTTP, ZIP, protobuf and SQLite packages. It runs without Node, external commands or a system SQLite library.
+A headless Blood library for syncing [Actual Budget](https://actualbudget.org/) data. Download an unencrypted budget once, work against a local SQLite cache and sync incremental changes. The library manages accounts, transactions, payees, categories and import rules. It uses Blood's HTTP, ZIP, protobuf, regex and SQLite packages and runs without Node, external commands or a system SQLite library.
 
 ## Try it locally
 
@@ -19,15 +19,20 @@ cd bench
 mise trust
 mise install
 mise exec -- npm ci --ignore-scripts --no-audit --no-fund
+mise exec -- npm run test:api
 mise exec -- npm test
 mise exec -- npm run test:recovery
 ```
 
-The rehearsal starts Actual 26.12.0 on a random loopback port and generates a password and a temporary budget. The official client creates an account, uploads the snapshot and renames the account. Blood downloads one ZIP, reads the renamed account and sends seven changes for a single synthetic bank transaction. A fresh official client verifies the transaction and edits the notes. A new Blood process receives the edit without a second ZIP, skips the duplicate import and finishes with zero changes in either direction.
+Each run starts Actual 26.12.0 on a random loopback port with a generated password and a temporary budget. The harness checks SQLite integrity and compares the cached Merkle tree with `@actual-app/crdt`. It shuts down the server and removes its temporary data on exit.
 
-The recovery run withholds a successful write receipt, checks that the same timestamps survive a restart and delivers an older edit behind the saved cursor. The harness checks SQLite integrity and compares the cached Merkle tree with `@actual-app/crdt`. It shuts down the server and removes its temporary data on exit.
+`test:api` imports the same purchase through Blood and `@actual-app/api` and compares the result after applying rules from both clients. Fresh official clients verify the edits, split transactions, transfers, merges, deletions and reimports. Each new Blood process reuses the original download.
 
-Both entry points fetch package provenance before frozen Blood commands. The native suite uses a stub HTTP service and real SQLite files. Node is only needed inside `bench/`.
+In `npm test`, the official client creates an account, uploads the snapshot and renames the account. Blood downloads one ZIP, reads the renamed account and sends seven changes for a single synthetic bank transaction. A fresh official client verifies the transaction and edits the notes. A new Blood process receives the edit without a second ZIP, skips the duplicate import and finishes with zero changes in either direction.
+
+`test:recovery` withholds a successful write receipt, checks that the same timestamps survive a restart and delivers an older edit behind the saved cursor.
+
+The test commands fetch package provenance before frozen Blood commands. The native suite uses a stub HTTP service and real SQLite files. Node is only needed inside `bench/`.
 
 ## Use the library
 
@@ -71,9 +76,14 @@ pub fn main() fails { actual.Error, sql.Error, std.sys.IoError, std.os.Errno, st
             server_url: "http://127.0.0.1:${fixture.port}", password: fixture.password, data_dir: fixture.directory,
         })?
         let budget = session.download_budget(fixture.group)?
-        let _ = budget.sync()?
         let accounts = budget.get_accounts()?
-        std.sys.Stdio.write_out("${std.json.encode(accounts)}\n")?
+        if accounts.is_empty() { fail actual.Error.NotFound }
+        let rows = [actual.ImportTransaction {
+            date: "2026-06-05", amount: -1234, imported_id: .Some("bank-1"), payee_name: .Some("CAFÉ ÑANDÚ"),
+        }]
+        let result = budget.import_transactions(accounts[0].id, rows)?
+        let _ = budget.sync()?
+        std.sys.Stdio.write_out("${std.json.encode(result)}\n")?
     }
 }
 ```
@@ -82,8 +92,28 @@ pub fn main() fails { actual.Error, sql.Error, std.sys.IoError, std.os.Errno, st
 
 `sync` reports the number of cells sent, newly received and HTTP rounds used. Writes keep their original hybrid logical timestamps until the server's Merkle tree agrees with the local log. If the trees differ, the client retries from the earliest differing time range. An interrupted write can be retried by reopening the budget. A conflicting timestamp or a changed remote file identity fails without silently replacing the cache.
 
+## Working with a budget
+
+Use integer amounts in the budget's smallest currency unit and ISO dates (`YYYY-MM-DD`). Transaction ranges include both endpoints. The default balance cutoff and opening balance date use the UTC calendar day. Mutations commit locally with their sync messages in a single transaction. Call `budget.sync()` to exchange them with the server.
+
+| Operation | Methods on `Budget` |
+| --- | --- |
+| Accounts | `get_accounts`, `create_account`, `update_account`, `close_account`, `reopen_account`, `delete_account`, `get_account_balance` |
+| Transactions | `get_transactions`, `add_transactions`, `import_transactions`, `update_transaction`, `delete_transaction` |
+| Payees | `get_payees`, `create_payee`, `update_payee`, `merge_payees`, `delete_payee` |
+| Categories | `get_category_groups`, `get_categories`, `create_category`, `update_category`, `delete_category` |
+| Rules | `get_rules`, `create_rule`, `update_rule`, `delete_rule` |
+
+`add_transactions` adds rows without matching and preserves the supplied payee names. `import_transactions` runs rules, reserves exact bank IDs within the account, then matches by amount within seven days, preferring the same payee. Split children and starting balances are excluded from fuzzy matching. A reconciled match stays untouched. The result lists added, updated and protected IDs and counts ignored inputs. Split children have their own IDs.
+
+Pass `actual.ImportOptions { dry_run: true }` as the third argument to preview changes without saving them. Preview IDs for new rows are temporary. Set `reimport_deleted` to `.Some(false)` to respect a bank ID's deletion or `.Some(true)` to allow it again. Omitting it uses the account preference, which defaults to allowing reimport. Set `payee_name_normalization` to `"original"` to preserve capitalization.
+
+Patches distinguish omitted fields, `.Set(value)` and `.Clear`. For example, `budget.update_transaction(id, .{ notes: .Clear, cleared: .Set(true) })?` clears a note and marks the transaction cleared. Patch a split child by its own ID to retain its other fields. Replacing `subtransactions` creates new child IDs.
+
+Rules use Actual's public field names. Imports apply pre, default and post rules in specificity order. The engine supports text, regex, tag, amount, calendar and recurring date comparisons, field assignments, simple template substitutions, note edits, schedule links, exclusions and fixed, percentage or remainder splits. Spreadsheet formulas, arbitrary Handlebars helpers and moving an import to a different account through a rule are unsupported. An unsupported action encountered during import fails the batch.
+
 ## Scope
 
 Use synthetic loopback data while the project is experimental. The cache holds plaintext financial data. The tests cover the schema produced by Actual 26.12.0. The library adds its own cache tables and does not migrate arbitrary historical Actual schemas. Encrypted budgets are rejected. Blood's TLS implementation is experimental and unaudited.
 
-The exact-ID import in the rehearsal is a test fixture. General transaction import, matching, rules, other account and budget operations, the CLI and performance benchmarks are still ahead.
+Budget allocations, typed queries, the CLI, performance benchmarks and encrypted budgets are planned separately. This library does not manage bank connections.

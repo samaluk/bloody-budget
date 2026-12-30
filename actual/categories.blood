@@ -1,0 +1,138 @@
+namespace actual
+
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct Category {
+    pub id: str
+    pub name: str
+    pub group_id: str
+    pub is_income: bool
+    pub hidden: bool
+}
+
+@derive(std.Json)
+pub struct CategoryGroup {
+    pub id: str
+    pub name: str
+    pub is_income: bool
+    pub hidden: bool
+    pub categories: Vec<Category>
+}
+
+@derive(sql.Row)
+priv struct GroupRow { priv id: str, priv name: str, priv is_income: bool, priv hidden: bool }
+
+priv fn categories() -> Vec<Category> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT c.id, c.name, c.cat_group AS group_id, c.is_income, c.hidden
+        FROM categories c JOIN category_groups g ON c.cat_group = g.id
+        WHERE c.tombstone = 0 AND g.tombstone = 0
+        ORDER BY g.is_income, g.sort_order, g.id, c.sort_order, c.id".query_as<Category>()?
+}
+
+pub fn Budget.get_category_groups(budget: Budget, hidden: Option<bool> = .None) -> Vec<CategoryGroup>
+    needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error, std.sys.IoError } {
+    provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
+        let _ = cursor(budget)?
+        let groups = sql"SELECT id, name, is_income, hidden FROM category_groups WHERE tombstone = 0
+            ORDER BY is_income, sort_order, id".query_as<GroupRow>()?
+        let rows = categories()?
+        let result = Vec.new<CategoryGroup>()
+        for group in groups {
+            if hidden is .Some(value) && group.hidden != value { continue }
+            result.push(CategoryGroup {
+                id: group.id.clone(), name: group.name.clone(), is_income: group.is_income, hidden: group.hidden,
+                categories: [c.clone() for c in rows if c.group_id == group.id && (hidden.is_none() || hidden == .Some(c.hidden))],
+            })
+        }
+        result
+    }
+}
+
+pub fn Budget.get_categories(budget: Budget, hidden: Option<bool> = .None) -> Vec<Category>
+    needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error, std.sys.IoError } {
+    provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
+        let _ = cursor(budget)?
+        let rows = categories()?
+        if hidden == .Some(false) {
+            let visible = sql"SELECT id FROM category_groups WHERE hidden = 0 AND tombstone = 0".query_as<Id>()?
+            let groups = Set.new<str>()
+            for group in visible { let _ = groups.insert(group.id.clone()) }
+            return [c.clone() for c in rows if !c.hidden && groups.contains(c.group_id)]
+        }
+        [c.clone() for c in rows if hidden.is_none() || c.hidden]
+    }
+}
+
+@derive(std.Json)
+pub struct NewCategory { pub name: str, pub group_id: str, pub is_income: bool = false, pub hidden: bool = false }
+
+@derive(std.Json)
+pub struct CategoryPatch {
+    pub name: std.FieldPatch<str> = .Unchanged
+    pub group_id: std.FieldPatch<str> = .Unchanged
+    pub is_income: std.FieldPatch<bool> = .Unchanged
+    pub hidden: std.FieldPatch<bool> = .Unchanged
+}
+
+priv fn category_name(id: str, name: str, group: str) -> str needs { sql.Db } fails { Error, sql.Error } {
+    require_row("category_groups", group)?
+    let clean = name_of(name)?
+    let key = std.text.lower(clean)
+    for row in categories()? {
+        if row.id != id && row.group_id == group && std.text.lower(row.name) == key { fail .DuplicateName }
+    }
+    clean
+}
+
+pub fn Budget.create_category(budget: Budget, category: NewCategory) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError, std.os.Errno } {
+    provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
+        mutate(budget, |mut edits: Changes| -> str {
+            let name = category_name("", category.name, category.group_id)?
+            let id = std.Uuid.v4()?.text()
+            let first = sql"SELECT min(sort_order) FROM categories
+                WHERE cat_group = ${category.group_id} AND tombstone = 0".scalar_opt<f64>()? ?? 32768.0
+            put(mut edits, "categories", id, "name", .Text(name))
+            put(mut edits, "categories", id, "cat_group", sql.text(category.group_id))
+            put(mut edits, "categories", id, "is_income", .Bool(category.is_income))
+            put(mut edits, "categories", id, "hidden", .Bool(category.hidden))
+            put(mut edits, "categories", id, "sort_order", .Real(first / 2.0))
+            put(mut edits, "category_mapping", id, "transferId", sql.text(id))
+            id
+        })?
+    }
+}
+
+pub fn Budget.update_category(budget: Budget, id: str, fields: CategoryPatch)
+    needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error, std.sys.IoError } {
+    provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
+        mutate(budget, |mut edits: Changes| {
+            let .Some(old) = sql"SELECT id, name, cat_group AS group_id, is_income, hidden FROM categories
+                WHERE id = $id AND tombstone = 0".query_opt<Category>()? else { fail Error.NotFound }
+            let name = if fields.name is .Set(value) { value.clone() } else { old.name }
+            let group = if fields.group_id is .Set(value) { value.clone() } else { old.group_id }
+            let clean = category_name(id, name, group)?
+            if fields.name is .Clear { fail .InvalidField }
+            if fields.name is .Set(_) { put(mut edits, "categories", id, "name", .Text(clean)) }
+            apply_patch(mut edits, "categories", id, "cat_group", fields.group_id, false)?
+            apply_patch(mut edits, "categories", id, "is_income", fields.is_income, false)?
+            apply_patch(mut edits, "categories", id, "hidden", fields.hidden, false)?
+            if edits.cells.is_empty() { fail .InvalidField }
+        })?
+    }
+}
+
+pub fn Budget.delete_category(budget: Budget, id: str, transfer: Option<str> = .None)
+    needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error, std.sys.IoError } {
+    provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
+        mutate(budget, |mut edits: Changes| {
+            require_row("categories", id)?
+            if transfer is .Some(target) {
+                require_row("categories", target)?
+                let income = sql"SELECT is_income FROM categories WHERE id = $id".scalar<bool>()?
+                if income != sql"SELECT is_income FROM categories WHERE id = $target".scalar<bool>()? { fail .InvalidField }
+                redirect(mut edits, .Category, id, target)?
+            }
+            put(mut edits, "categories", id, "tombstone", .Bool(true))
+        })?
+    }
+}

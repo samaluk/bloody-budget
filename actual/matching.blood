@@ -1,0 +1,97 @@
+namespace actual
+
+priv struct Incoming {
+    priv entry: ImportTransaction
+    priv matched: Option<u64> = .None
+}
+
+priv fn match_rows(mut batch: Vec<Incoming>, rows: [Entry], reimport: bool) fails { Error } {
+    let exact = Map.new<str, u64>()
+    let candidates = Map.new<i64, Vec<u64>>()
+    let days = Vec.filled<i64>(rows.len(), 0)
+    for i in 0..rows.len() {
+        let row = rows[i]
+        if row.imported_id is .Some(key) && (!row.tombstone || (!reimport && !exact.contains(key))) {
+            exact.insert(key.clone(), i)
+        }
+        if row.tombstone || row.is_child || row.parent_id.is_some() || row.starting_balance_flag { continue }
+        let indexes = candidates.remove(row.amount) ?? []
+        indexes.push(i)
+        candidates.insert(row.amount, indexes)
+        days[i] = day(date_text(row.date)?)?
+    }
+    let used = Set.new<u64>()
+    for i in 0..batch.len() {
+        if batch[i].entry.imported_id is .Some(key) && exact.lookup(key) is .Some(index) {
+            batch[i].matched = .Some(index)
+            let _ = used.insert(index)
+        }
+    }
+    for same_payee in [true, false] {
+        for i in 0..batch.len() {
+            if batch[i].matched.is_some() { continue }
+            let entry = batch[i].entry
+            let .Some(indexes) = candidates.get_view(entry.amount) else { continue }
+            let date = day(entry.date)?
+            let best = 16i64
+            let selected: Option<u64> = .None
+            for index in indexes {
+                let row = rows[index]
+                if used.contains(index) || (entry.imported_id.is_some() && row.imported_id.is_some()) { continue }
+                if same_payee && entry.payee != row.payee { continue }
+                let score = (days[index] - date).abs() * 2 + (if row.imported_id.is_some() { 1 } else { 0 })
+                if score < best { best = score; selected = .Some(index) }
+            }
+            if selected is .Some(index) {
+                let _ = used.insert(index)
+                batch[i].matched = .Some(index)
+            }
+        }
+    }
+}
+
+priv fn use_payee(mut changes: Changes, mut book: Catalog, id: Option<str>) {
+    if id is .Some(key) && book.pending.remove(key) is .Some(name) { insert_payee(mut changes, key, name, .None) }
+}
+
+priv fn reconcile(mut changes: Changes, mut book: Catalog, row: Entry, entry: ImportTransaction,
+    options: ImportOptions, mut result: ImportResult)
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.os.Errno } {
+    if row.tombstone || row.reconciled || row.is_child || row.starting_balance_flag {
+        result.ignored += 1
+        if row.reconciled { result.protected.push(row.id.clone()) }
+        return
+    }
+    let before = changes.cells.len()
+    if entry.imported_id != row.imported_id { optional_text(mut changes, row.id, "financial_id", entry.imported_id) }
+    if entry.imported_payee != row.imported_payee { optional_text(mut changes, row.id, "imported_description", entry.imported_payee) }
+    if row.raw_synced_data.is_none() { optional_text(mut changes, row.id, "raw_synced_data", entry.raw_synced_data) }
+    if row.payee.is_none() && row.transfer_id.is_none() {
+        use_payee(mut changes, mut book, entry.payee)
+        optional_text(mut changes, row.id, "description", entry.payee)
+    }
+    if row.category.is_none() && !row.is_parent { optional_text(mut changes, row.id, "category", entry.category) }
+    if (row.notes ?? "").is_empty() && entry.notes != row.notes { optional_text(mut changes, row.id, "notes", entry.notes) }
+    let clear = !row.cleared && entry.cleared == .Some(true)
+    let date = date_repr(entry.date)?
+    let move_date = options.update_dates && date != row.date
+    if clear { put(mut changes, "transactions", row.id, "cleared", .Bool(true)) }
+    if move_date { put(mut changes, "transactions", row.id, "date", .Int(date)) }
+    if options.run_transfers && row.payee.is_none() && row.transfer_id.is_none() && !row.is_parent &&
+        book.transfers.lookup(entry.payee ?? "") is .Some(target) {
+        let source = ImportTransaction { date: if move_date { entry.date.clone() } else { date_text(row.date)? }, amount: row.amount,
+            notes: if (row.notes ?? "").is_empty() { entry.notes.clone() } else { row.notes.clone() },
+            category: if row.category.is_none() { entry.category.clone() } else { row.category.clone() }, schedule: row.schedule.clone() }
+        pair_transfer(mut changes, book.account, row.id, target, source, std.sys.Clock.wall().ns / 1_000_000)?
+    }
+    if changes.cells.len() == before { result.ignored += 1; return }
+    result.updated.push(row.id.clone())
+    if row.is_parent && (clear || move_date) {
+        let children = sql"SELECT id FROM transactions WHERE parent_id = ${row.id} AND isChild = 1 AND tombstone = 0 AND reconciled = 0".query_as<Id>()?
+        for child in children {
+            if clear { put(mut changes, "transactions", child.id, "cleared", .Bool(true)) }
+            if move_date { put(mut changes, "transactions", child.id, "date", .Int(date)) }
+            result.updated.push(child.id.clone())
+        }
+    }
+}

@@ -1,0 +1,94 @@
+namespace actual
+
+@derive(std.Json)
+priv struct Pattern { @std.Json(rename: "type") priv kind: str, priv value: i64 }
+
+@derive(std.Json)
+priv struct Recurrence {
+    priv start: str
+    priv frequency: str
+    priv interval: i64 = 1
+    priv patterns: Vec<Pattern> = []
+    @std.Json(rename: "endMode") priv end_mode: str = "never"
+    @std.Json(rename: "endOccurrences") priv count: Option<i64> = .None
+    @std.Json(rename: "endDate") priv until: Option<str> = .None
+}
+
+priv fn occurs_in_month(date: std.time.Date, start: std.time.Date, patterns: [Pattern]) -> bool {
+    if patterns.is_empty() { return date.day == start.day }
+    let weekday = std.text.upper(std.time.weekday_short(std.time.weekday(date)))
+    let d = date.day.to_i64()
+    let remaining = std.time.days_in_month(date.year, date.month).to_i64() - d
+    for pattern in patterns {
+        if pattern.kind == "day" {
+            if pattern.value == d || pattern.value == -remaining - 1 { return true }
+        } else if weekday.starts_with(pattern.kind) && (pattern.value == (d - 1) / 7 + 1 || pattern.value == -(remaining / 7) - 1) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn occurs(rule: Recurrence, date: std.time.Date, start: std.time.Date, limit: Option<i64>) -> bool {
+    let elapsed = std.time.days_from_civil(date) - std.time.days_from_civil(start)
+    if elapsed < 0 { return false }
+    let step = rule.interval
+    if rule.frequency == "daily" || rule.frequency == "weekly" {
+        if rule.frequency == "weekly" { step *= 7 }
+        return elapsed % step == 0 && elapsed / step < (limit ?? std.i64.MAX)
+    }
+    let months = (date.year - start.year).to_i64() * 12 + date.month.to_i64() - start.month.to_i64()
+    if rule.frequency == "yearly" { step *= 12 }
+    if months % step != 0 || !occurs_in_month(date, start, rule.patterns) { return false }
+    let .Some(count) = limit else { return true }
+    let seen = 0i64
+    let offset = 0i64
+    while offset <= months {
+        let anchor = std.time.add_months(start, offset)
+        let first = std.time.add_days(anchor, 1 - anchor.day.to_i64())
+        let n = std.time.days_in_month(first.year, first.month).to_u64()
+        for i in 0..n {
+            let candidate = std.time.add_days(first, i.to_i64())
+            if candidate >= start && candidate <= date && occurs_in_month(candidate, start, rule.patterns) {
+                seen += 1
+                if seen > count { return false }
+            }
+        }
+        if step > months - offset { break }
+        offset += step
+    }
+    true
+}
+
+priv fn recurring_date(term: RuleStep, date: str) -> bool fails { Error } {
+    let rule = try { std.json.decode<Recurrence>(term.value.encode())? } catch { _ => fail .InvalidRule }
+    if term.op != "is" && term.op != "isapprox" { fail .InvalidRule }
+    let periods: Vec<str> = ["daily", "weekly", "monthly", "yearly"]
+    let patterns: Vec<str> = ["day", "MO", "TU", "WE", "TH", "FR", "SA", "SU"]
+    if !periods.contains(rule.frequency) || rule.interval < 1 || rule.interval > std.i64.MAX / 12 { fail .InvalidRule }
+    if rule.frequency != "monthly" && !rule.patterns.is_empty() { fail .UnsupportedRule }
+    for p in rule.patterns {
+        if !patterns.contains(p.kind) || p.value == 0 || p.value < -31 || p.value > 31 {
+            fail .InvalidRule
+        }
+    }
+    let _ = day(rule.start)?
+    let from = try { std.time.parse_date(rule.start)? } catch { _ => fail .InvalidRule }
+    let current = try { std.time.parse_date(date)? } catch { _ => fail .InvalidDate }
+    let limit: Option<i64> = .None
+    let last = std.i64.MAX
+    match rule.end_mode {
+        "never" => {},
+        "on_date" => { let .Some(until) = rule.until else { fail .InvalidRule }; last = day(until)? },
+        "after_n_occurrences" => { if (rule.count ?? 0) <= 0 { fail .InvalidRule }; limit = rule.count },
+        _ => fail .InvalidRule,
+    }
+    let radius = if term.op == "isapprox" { 2i64 } else { 0i64 }
+    let delta = -radius
+    while delta <= radius {
+        let candidate = std.time.add_days(current, delta)
+        if std.time.days_from_civil(candidate) <= last && occurs(rule, candidate, from, limit) { return true }
+        delta += 1
+    }
+    false
+}

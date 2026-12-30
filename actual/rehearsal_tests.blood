@@ -9,29 +9,14 @@ priv struct Trial {
     priv phase: str
 }
 
-priv fn import_transactions(budget: Budget, account: str) -> bool
+priv fn import_sample(budget: Budget, account: str) -> bool
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
     fails { Error, sql.Error, std.sys.IoError, std.os.Errno } {
-    let lock = acquire(budget)?
-    defer std.sys.Fs.close_quiet(move lock)
-    let path = database_path(budget)?
-    let row = std.Uuid.v4()?.text()
-    let sort = std.sys.Clock.wall().ns / 1_000_000
-    let fields: Vec<(str, sql.Val)> = [
-        ("acct", sql.text(account)), ("financial_id", .Text("bank-1")), ("amount", .Int(-1234)),
-        ("date", .Int(20260605)), ("cleared", .Bool(true)), ("sort_order", .Int(sort)),
-        ("imported_description", .Text("Café Ñandú")),
-    ]
-    let changes = [Change { dataset: "transactions", row: row.clone(), column: field.0.clone(), value: field.1.clone() } for field in fields]
-    provide { sql.sqlite.Open(path, .{}) } {
-        sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
-        let _ = cursor(budget)?
-        sql.tx_write(|mut tx: sql.Tx| -> bool {
-            let existing = tx.scalar_opt<str>(sql"SELECT id FROM transactions WHERE acct = $account AND financial_id = 'bank-1'")?
-            if existing.is_none() { record(tx, changes)? }
-            existing.is_none()
-        })?
-    }
+    let entry = ImportTransaction { date: "2026-06-05", amount: -1234, imported_id: .Some("bank-1"),
+        imported_payee: .Some("Café Ñandú"), cleared: .Some(true) }
+    let result = budget.import_transactions(account, [entry])?
+    assert result.added.len() + result.ignored == 1
+    !result.added.is_empty()
 }
 
 priv fn live_trial(trial: Trial)
@@ -41,10 +26,16 @@ priv fn live_trial(trial: Trial)
         server_url: "http://127.0.0.1:${trial.port}", password: trial.password.clone(), data_dir: trial.directory.clone(),
     })?
     let budget = session.download_budget(trial.group)?
+    if trial.phase.starts_with("api-") {
+        exercise_api(budget, trial.phase)?
+        assert budget.sync()?.sent > 0
+        assert budget.sync()? == SyncResult { rounds: 1 }
+        return
+    }
     let accounts = budget.get_accounts()?
     assert accounts.len() == 1 && accounts[0].name == "Everyday"
     assert accounts[0].offbudget == (trial.phase == "repair")
-    let added = import_transactions(budget, accounts[0].id)?
+    let added = import_sample(budget, accounts[0].id)?
     assert added == (trial.phase == "import" || trial.phase == "interrupt")
     if trial.phase == "interrupt" {
         let failed = try { let _ = budget.sync()?; false } catch {
@@ -58,10 +49,8 @@ priv fn live_trial(trial: Trial)
     assert result.sent == (if added { 7 } else { 0 }) && result.received == 0
     assert budget.sync()? == SyncResult { rounds: 1 }
     if !added {
-        let path = database_path(budget)?
-        provide { sql.sqlite.Open(path, .{}) } {
-            assert sql"SELECT notes FROM transactions WHERE financial_id = 'bank-1'".scalar<str>()? == "Edited in Actual"
-        }
+        let rows = budget.get_transactions(accounts[0].id, "2026-06-01", "2026-06-30")?
+        assert rows.len() == 1 && rows[0].notes == .Some("Edited in Actual")
     }
 }
 
@@ -86,8 +75,8 @@ test "a downloaded budget supports an idempotent native import and incremental s
                 let budget = session.download_budget("group")?
                 let accounts = budget.get_accounts()?
                 assert accounts.len() == 1 && accounts[0].name == "Everyday"
-                assert import_transactions(budget, accounts[0].id)?
-                assert !import_transactions(budget, accounts[0].id)?
+                assert import_sample(budget, accounts[0].id)?
+                assert !import_sample(budget, accounts[0].id)?
                 let tree = ""
                 let path = database_path(budget)?
                 provide { sql.sqlite.Open(path, .{}) } {

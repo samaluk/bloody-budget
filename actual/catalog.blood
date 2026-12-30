@@ -1,0 +1,56 @@
+namespace actual
+
+priv struct Catalog {
+    priv account: str
+    priv offbudget: bool
+    priv names: Map<str, str> = Map.new<str, str>()
+    priv payee_names: Map<str, str> = Map.new<str, str>()
+    priv transfers: Map<str, str> = Map.new<str, str>()
+    priv pending: Map<str, str> = Map.new<str, str>()
+    priv groups: Map<str, str> = Map.new<str, str>()
+    priv aliases: Map<str, str> = Map.new<str, str>()
+}
+
+@derive(sql.Row)
+priv struct Alias { priv id: str, priv target: str }
+
+priv fn mappings() -> Map<str, str> needs { sql.Db } fails { sql.Error } {
+    let result = Map.new<str, str>()
+    let aliases = sql"SELECT id, targetId AS target FROM payee_mapping WHERE id <> targetId
+        UNION ALL SELECT id, transferId AS target FROM category_mapping WHERE id <> transferId".query_as<Alias>()?
+    for alias in aliases { result.insert(alias.id.clone(), alias.target.clone()) }
+    result
+}
+
+priv fn catalog(account: str) -> Catalog needs { sql.Db } fails { Error, sql.Error } {
+    let .Some(offbudget) = sql"SELECT offbudget FROM accounts WHERE id = $account AND tombstone = 0".scalar_opt<bool>()?
+        else { fail Error.NotFound }
+    let result = Catalog { account: account.clone(), offbudget }
+    for p in payees()? {
+        if p.transfer_acct is .Some(other) { result.transfers.insert(p.id.clone(), other.clone()) }
+        else { result.names.insert(std.text.lower(p.name), p.id.clone()) }
+        result.payee_names.insert(p.id.clone(), p.name.clone())
+    }
+    for c in categories()? { result.groups.insert(c.id.clone(), c.group_id.clone()) }
+    result.aliases = mappings()?
+    result
+}
+
+priv fn resolve_name(mut book: Catalog, raw: str) -> str needs { std.sys.Random } fails { std.os.Errno, Error } {
+    let name = name_of(raw)?
+    let key = std.text.lower(name)
+    if book.names.lookup(key) is .Some(id) { return id.clone() }
+    let id = std.Uuid.v4()?.text()
+    book.names.insert(key, id.clone())
+    book.payee_names.insert(id.clone(), name.clone())
+    book.pending.insert(id.clone(), name)
+    id
+}
+
+priv fn reference(book: Catalog, id: Option<str>, kind: Mapping) -> Option<str> fails { Error } {
+    let .Some(key) = id else { return .None }
+    let target = book.aliases.lookup(key) ?? key.clone()
+    if kind is .Payee && !book.payee_names.contains(target) { fail .NotFound }
+    if kind is .Category && !book.groups.contains(target) { fail .NotFound }
+    .Some(target)
+}
