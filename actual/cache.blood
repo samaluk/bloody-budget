@@ -5,20 +5,31 @@ pub struct Budget {
     priv group: str
     priv file: str
     priv directory: str
+    priv encryption: Option<Encryption> = .None
+}
+
+pub fn Budget.shutdown(move budget: Budget) {
+    if move budget.encryption is .Some(key) { key.cipher.wipe() }
+    budget.session.shutdown()
 }
 
 priv const CACHE_SCHEMA: str = "CREATE TABLE bb_sync (
         id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL,
-        server TEXT NOT NULL, file_id TEXT NOT NULL, group_id TEXT NOT NULL, since TEXT NOT NULL);
+        server TEXT NOT NULL, file_id TEXT NOT NULL, group_id TEXT NOT NULL, since TEXT NOT NULL, key_id TEXT);
     CREATE TABLE bb_prefs (id TEXT PRIMARY KEY, value);
     CREATE TABLE IF NOT EXISTS messages_pending (
         dataset TEXT NOT NULL, row TEXT NOT NULL, column TEXT NOT NULL, timestamp TEXT NOT NULL,
         value TEXT NOT NULL, PRIMARY KEY (dataset, row, column));"
 
 priv fn cursor(budget: Budget) -> str needs { sql.Db } fails { sql.Error, Error } {
-    let saved = sql"SELECT since FROM bb_sync WHERE id = 1 AND version = 1
+    let version = if budget.encryption.is_some() { 2i64 } else { 1i64 }
+    let saved = sql"SELECT since FROM bb_sync WHERE id = 1 AND version = $version
         AND server = ${budget.session.url} AND file_id = ${budget.file} AND group_id = ${budget.group}".scalar_opt<str>()?
     let .Some(value) = saved else { fail .InvalidCache }
+    if budget.encryption is .Some(key) {
+        let matches = sql"SELECT 1 FROM bb_sync WHERE id = 1 AND key_id = ${key.id}".scalar_opt<i64>()?
+        if matches.is_none() { fail .InvalidCache }
+    }
     let _ = parse_stamp(value)?
     value
 }
@@ -36,8 +47,9 @@ priv fn initialize(budget: Budget, node: str, name: str) needs { sql.Db, std.sys
     advance(mut clock.stamp, wall, .Some(parse_stamp(newest)?))?
     clock.stamp.node = node.clone()
     sql.exec_script(CACHE_SCHEMA)?
-    let _ = sql"INSERT INTO bb_sync(id, version, server, file_id, group_id, since)
-        VALUES (1, 1, ${budget.session.url}, ${budget.file}, ${budget.group}, $newest)".exec()?
+    let (version, key_id) = if budget.encryption is .Some(key) { (2i64, sql.text(key.id)) } else { (1i64, sql.Val.Null) }
+    let _ = sql"INSERT INTO bb_sync(id, version, server, file_id, group_id, since, key_id)
+        VALUES (1, $version, ${budget.session.url}, ${budget.file}, ${budget.group}, $newest, $key_id)".exec()?
     let _ = sql"INSERT INTO bb_prefs(id, value) VALUES ('budgetName', $name)".exec()?
     save_clock(mut clock)?
 }
@@ -45,7 +57,7 @@ priv fn initialize(budget: Budget, node: str, name: str) needs { sql.Db, std.sys
 priv fn install(budget: Budget)
     needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random }
     fails { Error, sql.Error, std.sys.IoError, std.os.Errno } {
-    let snapshot = extract(download(budget.session, budget.file)?)?
+    let snapshot = extract(download(budget)?)?
     let node = std.enc.hex_str_in(std.sys.Random.bytes(8)?, .Lower)
     let scratch = "${budget.directory}.$node"
     std.sys.Fs.create_dir_mode(scratch, 0o700)?
@@ -74,14 +86,17 @@ pub struct OpenResult {
     pub sync: SyncResult
 }
 
-pub fn Session.open_budget(session: Session, sync_id: str) -> (Budget, OpenResult)
+pub fn Session.open_budget(session: Session, sync_id: str, encryption_password: Option<str> = .None) -> (Budget, OpenResult)
     needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random }
     fails { Error, sql.Error, std.sys.IoError, std.os.Errno } {
-    let file = resolve_file(session, sync_id)?
+    let remote = resolve_file(session, sync_id)?
+    let encryption = unlock(session, remote, encryption_password)?
+    let key = std.enc.hex_str_in(std.crypto.sha256("${session.url}\n$sync_id"), .Lower)
+    let budget = Budget { session: session.clone(), group: sync_id.clone(), file: remote.file, encryption, directory: "" }
+    errdefer budget.shutdown()
     std.sys.Fs.make_dir_all(session.data_dir)?
     let root = std.sys.Fs.resolve(session.data_dir)?
-    let key = std.enc.hex_str_in(std.crypto.sha256("${session.url}\n$sync_id"), .Lower)
-    let budget = Budget { session: session.clone(), group: sync_id.clone(), file, directory: std.path.join(root, key) }
+    budget.directory = std.path.join(root, key)
     let fd = acquire(budget)?
     defer std.sys.Fs.close_quiet(move fd)
     let downloaded = !std.sys.Fs.exists(budget.directory)?
@@ -89,10 +104,10 @@ pub fn Session.open_budget(session: Session, sync_id: str) -> (Budget, OpenResul
     (budget, OpenResult { downloaded, sync: sync_locked(budget)? })
 }
 
-pub fn Session.download_budget(session: Session, sync_id: str) -> Budget
+pub fn Session.download_budget(session: Session, sync_id: str, encryption_password: Option<str> = .None) -> Budget
     needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random }
     fails { Error, sql.Error, std.sys.IoError, std.os.Errno } {
-    let (budget, _) = session.open_budget(sync_id)?
+    let (budget, _) = session.open_budget(sync_id, encryption_password)?
     budget
 }
 

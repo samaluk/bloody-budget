@@ -1,0 +1,99 @@
+namespace actual
+
+priv const PASSPHRASE: str = "sintética ¡ñ!"
+priv const SEALED_RECEIPT: str = "0a760a2e323032362d30312d30325430333a30343a30352e3030365a2d303030302d6161616161616161616161616161616110011a420a0c01010101010101010101010112105127550fe8242d90dd7608a8a9f47fcc1a20f1cc9dd7908ca065a86b5a5ca947f968b990174866fe679ca142723f1177fcd012027b7d"
+
+priv fn key_fixture() -> KeyInfo {
+    KeyInfo {
+        id: "key", salt: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+        proof: .Some(r#"{"value":"YHDBPlAd6OQTq7qBJJk0","meta":{"keyId":"key","algorithm":"aes-256-gcm","iv":"PT09PT09PT09PT09","authTag":"mbRiRQ5maib5wW0a5L2Kqg=="}}"#),
+    }
+}
+
+test "Actual key verification uses the UTF-8 password and base64 salt text and requires an authenticated proof" {
+    let info = key_fixture()
+    let wrong: Result<Encryption, Error> = try derive_key(info, "sintética ¡n!")
+    assert wrong is .Err(.InvalidEncryptionPassword)
+    info.id = "stale-key"
+    let mismatch: Result<Encryption, Error> = try derive_key(info, PASSPHRASE)
+    assert mismatch is .Err(.InvalidEncryptionMetadata)
+    info.proof = .None
+    let missing: Result<Encryption, Error> = try derive_key(info, PASSPHRASE)
+    assert missing is .Err(.InvalidEncryptionMetadata)
+}
+
+test "encrypted receipts interoperate with the official protobuf schema and reject damaged or plaintext messages" {
+    let encryption: Option<Encryption> = .Some(derive_key(key_fixture(), PASSPHRASE)?)
+    let wire = std.text.from_hex(SEALED_RECEIPT)?
+    assert decode_receipt(wire, encryption)?.messages == [sample_message()]
+    let locked: Result<Receipt, Error> = try decode_receipt(wire)
+    assert locked is .Err(.EncryptedBudget)
+    wire[wire.len() - 5] ^= 1
+    let damaged: Result<Receipt, Error> = try decode_receipt(wire, encryption)
+    assert damaged is .Err(.DecryptionFailed)
+    let plain: Result<Receipt, Error> = try decode_receipt(std.text.from_hex("${ENVELOPE}12027b7d")?, encryption)
+    assert plain is .Err(.EncryptionMismatch)
+}
+
+test "the encryption mode is explicit before any download or local write" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let settings = config()
+        settings.data_dir = std.path.join(temp.path(), "data")
+        sample_login()
+        let session = init(settings)?
+        defer session.shutdown()
+        let downgrade = try { let _ = session.open_budget("group", .Some(PASSPHRASE))?; false } catch {
+            Error.EncryptionMismatch => true,
+            _ => ?,
+        }
+        assert downgrade && !std.sys.Fs.exists(settings.data_dir)?
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/actual/sync/list-user-files", 200, r#"{"status":"ok","data":[
+            {"fileId":"file","groupId":"group","encryptKeyId":"key","deleted":0}]}"#)
+        http.ClientStubCtrl.on_post("/actual/sync/user-get-key", 200, std.json.encode(Response<KeyInfo> { status: "ok", data: key_fixture() }))
+        let rejected = try { let _ = session.download_budget("group", .Some("wrong"))?; false } catch {
+            Error.InvalidEncryptionPassword => true,
+            _ => ?,
+        }
+        assert rejected && !std.sys.Fs.exists(settings.data_dir)?
+        assert http.ClientStubCtrl.request_count() == 4
+    }
+}
+
+test "a changed encryption key cannot reuse the cache or upload queued edits" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let settings = config()
+        settings.data_dir = temp.path()
+        sample_login()
+        let session = init(settings)?
+        defer session.shutdown()
+        let budget = Budget {
+            session: session.clone(), file: "file", group: "group", directory: temp.path(),
+            encryption: .Some(derive_key(key_fixture(), PASSPHRASE)?),
+        }
+        defer budget.shutdown()
+        let path = std.path.join(temp.path(), "db.sqlite")
+        provide { sql.sqlite.Open(path, .{}) } {
+            sql.exec_script(SAMPLE_SCHEMA)?
+            initialize(budget, "0123456789abcdef", "Fixture")?
+        }
+        let _ = budget.create_account(.{ name: "Queued" })?
+        provide { sql.sqlite.Open(path, .{}) } {
+            let _ = sql"UPDATE bb_sync SET key_id = 'old-key'".exec()?
+        }
+        http.ClientStubCtrl.clear_requests()
+        let refused = try { let _ = budget.sync()?; false } catch {
+            Error.InvalidCache => true,
+            _ => ?,
+        }
+        assert refused && http.ClientStubCtrl.request_count() == 0
+        provide { sql.sqlite.Open(path, .{}) } {
+            assert !since(EPOCH)?.is_empty()
+            assert sql"SELECT since FROM bb_sync".scalar<str>()? == EPOCH
+        }
+    }
+}

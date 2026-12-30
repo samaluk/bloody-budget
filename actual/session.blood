@@ -81,31 +81,42 @@ priv fn authorized(session: Session, method: http.Method, endpoint: str) -> http
     try { request.with_header("X-ACTUAL-TOKEN", session.token)? } catch { _ => fail .InvalidResponse }
 }
 
-priv fn resolve_file(session: Session, group: str) -> str needs { http.Client } fails { Error } {
+pub fn Session.shutdown(move session: Session) {
+    std.text.zeroize(mut session.token)
+}
+
+priv fn resolve_file(session: Session, group: str) -> RemoteFile needs { http.Client } fails { Error } {
     if group.is_empty() { fail .InvalidConfiguration }
     let request = authorized(session, .Get, "list-user-files")?
     let files = response<Vec<RemoteFile>>(execute(move request)?)?
-    let selected = ""
+    let selected: Option<RemoteFile> = .None
     for file in files {
         let .Some(candidate) = file.group else { continue }
         if file.deleted != 0 || candidate != group { continue }
-        if !selected.is_empty() || file.file.is_empty() { fail .InvalidResponse }
-        if file.key is .Some(id) && !id.is_empty() { fail .EncryptedBudget }
-        selected = file.file.clone()
+        if selected.is_some() || file.file.is_empty() { fail .InvalidResponse }
+        selected = .Some(file.clone())
     }
-    if selected.is_empty() { fail .BudgetNotFound }
-    selected
+    let .Some(remote) = selected else { fail .BudgetNotFound }
+    remote
 }
 
-priv fn download(session: Session, file: str) -> Vec<u8> needs { http.Client } fails { Error } {
-    let request = authorized(session, .Get, "download-user-file")?
-    let get = try { request.with_header("X-ACTUAL-FILE-ID", file)? } catch { _ => fail .InvalidResponse }
-    execute(get.with_max_response_bytes(MAX_ARCHIVE))?
+priv fn file_bytes(budget: Budget, endpoint: str, limit: u64) -> Vec<u8> needs { http.Client } fails { Error } {
+    let request = authorized(budget.session, .Get, endpoint)?
+    let get = try { request.with_header("X-ACTUAL-FILE-ID", budget.file)? } catch { _ => fail .InvalidResponse }
+    execute(get.with_max_response_bytes(limit))?
 }
 
-priv fn exchange(session: Session, move packet: Vec<u8>) -> Receipt needs { http.Client } fails { Error } {
-    let request = authorized(session, .Post, "sync")?
+priv fn download(budget: Budget) -> Vec<u8> needs { http.Client } fails { Error } {
+    let .Some(key) = budget.encryption else { return file_bytes(budget, "download-user-file", MAX_ARCHIVE)? }
+    let info = response<FileInfo>(file_bytes(budget, "get-user-file-info", 1024 * 1024)?)?
+    if info.deleted != 0 || info.group != budget.group || info.file != budget.file { fail .InvalidResponse }
+    let .Some(meta) = info.meta else { fail .EncryptionMismatch }
+    decrypt_file(key, meta, file_bytes(budget, "download-user-file", MAX_ARCHIVE)?)?
+}
+
+priv fn exchange(budget: Budget, move packet: Vec<u8>) -> Receipt needs { http.Client } fails { Error } {
+    let request = authorized(budget.session, .Post, "sync")?
     let post = try { request.with_header("Content-Type", "application/actual-sync")? } catch { _ => fail .InvalidConfiguration }
     let bytes = execute(post.with_bytes_body(move packet).with_max_response_bytes(MAX_RESPONSE))?
-    decode_receipt(bytes)?
+    decode_receipt(bytes, budget.encryption)?
 }

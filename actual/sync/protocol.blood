@@ -17,7 +17,21 @@ priv struct Receipt {
     priv trie: Trie
 }
 
-priv fn request_bytes(file: str, group: str, since: str, messages: [Message]) -> Vec<u8> {
+priv fn encrypted_content(key: Encryption, plain: [u8], mut envelope: proto.Writer)
+    needs { std.sys.Random } fails { Error, std.os.Errno } {
+    let iv = std.sys.Random.bytes(std.crypto.AEAD_NONCE_LEN)?
+    let sealed = std.bytes.Bytes.new()
+    try { key.cipher.seal(iv, [], plain, mut sealed)? } catch { _ => fail .EncryptionFailed }
+    let content = proto.Writer.new()
+    content.bytes(1, iv)
+    content.bytes(2, sealed.view_of()[plain.len..])
+    content.bytes(3, sealed.view_of()[..plain.len])
+    envelope.bool(2, true)
+    envelope.bytes(3, content.view_of())
+}
+
+priv fn request_bytes(file: str, group: str, since: str, messages: [Message], encryption: Option<Encryption> = .None) -> Vec<u8>
+    needs { std.sys.Random } fails { Error, std.os.Errno } {
     let packet = proto.Writer.new()
     let envelope = proto.Writer.new()
     let content = proto.Writer.new()
@@ -29,11 +43,13 @@ priv fn request_bytes(file: str, group: str, since: str, messages: [Message]) ->
         content.string(4, msg.value)
         envelope.clear()
         envelope.string(1, msg.timestamp)
-        envelope.bytes(3, content.view_of())
+        if encryption is .Some(key) { encrypted_content(key, content.view_of(), mut envelope)? }
+        else { envelope.bytes(3, content.view_of()) }
         packet.message(1, envelope.view_of())
     }
     packet.string(2, file)
     packet.string(3, group)
+    if encryption is .Some(key) { packet.string(5, key.id) }
     packet.string(6, since)
     packet.finish()
 }
@@ -51,19 +67,46 @@ priv fn batch_end(messages: [Message], start: u64, limit: u64) -> u64 {
     end
 }
 
-priv fn decode_message(data: [u8], mut envelope: proto.Reader) -> Message fails { proto.Error, Error } {
+priv fn decrypted_content(key: Encryption, data: [u8], mut reader: proto.Reader) -> Vec<u8> fails { proto.Error, Error } {
+    let iv: Vec<u8> = []
+    let tag: Vec<u8> = []
+    let ciphertext: Vec<u8> = []
+    while reader.next(data)? is .Some(field) {
+        match field.number() {
+            1 => iv = reader.bytes(data, field)?,
+            2 => tag = reader.bytes(data, field)?,
+            3 => ciphertext = reader.bytes(data, field)?,
+            _ => {},
+        }
+    }
+    decrypt(key, iv, tag, move ciphertext)?
+}
+
+priv fn decode_message(data: [u8], mut envelope: proto.Reader, encryption: Option<Encryption>) -> Message fails { proto.Error, Error } {
     let stamp = ""
+    let encrypted = false
     let content: Option<proto.Reader> = .None
     while envelope.next(data)? is .Some(field) {
         match field.number() {
             1 => stamp = envelope.string(data, field)?,
-            2 => if envelope.bool(data, field)? { fail .EncryptedBudget },
+            2 => encrypted = envelope.bool(data, field)?,
             3 => content = .Some(envelope.child(data, field)?),
             _ => {},
         }
     }
+    if encrypted && encryption.is_none() { fail .EncryptedBudget }
     let .Some(reader) = content else { fail .InvalidMessage }
     let _ = parse_stamp(stamp)?
+    if encryption is .Some(key) {
+        if !encrypted { fail .EncryptionMismatch }
+        let plain = decrypted_content(key, data, mut reader)?
+        let inner = proto.Reader.new(plain, max_message_bytes: MAX_RESPONSE)?
+        return decode_content(move stamp, plain, mut inner)?
+    }
+    decode_content(move stamp, data, mut reader)?
+}
+
+priv fn decode_content(move stamp: str, data: [u8], mut reader: proto.Reader) -> Message fails { proto.Error, Error } {
     let msg = Message { timestamp: stamp, dataset: "", row: "", column: "", value: "" }
     while reader.next(data)? is .Some(field) {
         match field.number() {
@@ -80,7 +123,7 @@ priv fn decode_message(data: [u8], mut envelope: proto.Reader) -> Message fails 
     msg
 }
 
-priv fn unpack(data: [u8]) -> Receipt fails { proto.Error, Error } {
+priv fn unpack(data: [u8], encryption: Option<Encryption>) -> Receipt fails { proto.Error, Error } {
     let reader = proto.Reader.new(data, max_message_bytes: MAX_RESPONSE)?
     let messages = Vec.new<Message>()
     let merkle = ""
@@ -88,7 +131,7 @@ priv fn unpack(data: [u8]) -> Receipt fails { proto.Error, Error } {
         match field.number() {
             1 => {
                 let envelope = reader.child(data, field)?
-                messages.push(decode_message(data, mut envelope)?)
+                messages.push(decode_message(data, mut envelope, encryption)?)
             },
             2 => merkle = reader.string(data, field)?,
             _ => {},
@@ -98,8 +141,8 @@ priv fn unpack(data: [u8]) -> Receipt fails { proto.Error, Error } {
     Receipt { messages, trie: parse_trie(tree)? }
 }
 
-priv fn decode_receipt(data: [u8]) -> Receipt fails { Error } {
-    try { unpack(data)? } catch {
+priv fn decode_receipt(data: [u8], encryption: Option<Encryption> = .None) -> Receipt fails { Error } {
+    try { unpack(data, encryption)? } catch {
         proto.Error { .. } => fail .InvalidMessage,
         _ => ?,
     }
