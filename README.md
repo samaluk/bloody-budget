@@ -215,6 +215,46 @@ This is a typed subset of ActualQL for live transactions. Filters combine with A
 
 Arbitrary ActualQL expressions, joins and user-supplied SQL are outside this interface.
 
+## Loopback benchmarks
+
+Six paired runs on 2026-12-30 used an Intel Core i7-8700K, Debian 13 x86-64, Blood 0.0.26 in release mode, Node 24.24.0 and Actual 26.12.0. Each row shows the median elapsed time and the highest client RSS across six runs. The [raw samples](bench/results.json) include request counts. These measurements describe this host and workload.
+
+| Operation | Blood ms | Actual API ms | Blood peak MiB | Actual API peak MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Cold start and login | 69.2 | 359.5 | 5.9 | 150.0 |
+| Initial download and sync | 182.7 | 727.5 | 12.2 | 159.0 |
+| Import and sync 1,000 rows | 768.9 | 1,864.2 | 21.8 | 249.8 |
+| Cached sync, one remote edit | 112.3 | 583.7 | 14.6 | 158.3 |
+| Cached sync, no changes | 89.2 | 411.3 | 13.8 | 160.2 |
+| Import and sync 10,000 more | 6,386.9 | 18,762.7 | 71.8 | 1,109.9 |
+
+For 1,000 rows, Bloody Budget processed **1,301 rows/s** and the official client processed **536 rows/s**. For the next 10,000 rows, the rates were **1,566 rows/s** and **533 rows/s** respectively.
+
+The stripped CLI was **8.6 MiB**. The official client and its installed dependencies used **182.2 MiB**, or **303.3 MiB** including the Node executable. These are file sizes, excluding the server, build tools, caches and system libraries.
+
+### Reproduce the run
+
+From the repository root on Linux with mise installed, run
+
+```sh
+mise trust
+mise install
+cd bench
+mise trust
+mise install
+mise exec -- npm ci --ignore-scripts --no-audit --no-fund
+mkdir -p ../.build
+mise exec -- npm run --silent benchmark -- --runs 6 --json > ../.build/benchmark.json
+```
+
+Omit `--json` and the redirection for a table, or use `mise exec -- npm run benchmark -- --smoke` for a short correctness check. The harness fetches Blood dependencies and builds the release binary before timing begins.
+
+Each client gets a fresh unencrypted loopback server, an empty cache and the same synthetic inputs. The starting client alternates each round. Each timed operation starts a new process, logs in and shuts down. Cold start means a fresh process with no local budget. The harness leaves the operating system’s file cache alone. GNU Time 1.10 records the client’s peak RSS. Wall time includes the GNU Time wrapper, file input, JSON output and network exchanges. Server setup and verification run outside the timer.
+
+Both clients download a one-account snapshot and sync an account rename. After the first import, a fresh official client verifies every row and edits one note. The timed clients receive that edit, sync again while idle and import another 10,000 rows. The harness checks that each client downloads exactly one ZIP and that all 11,000 bank IDs, dates, amounts, imported payee names and cleared flags survive an independent official read-back.
+
+The Node adapter uses `api.init`, `api.downloadBudget` for first and cached opens, `api.importTransactions`, `api.sync` after imports and `api.shutdown`. It yields to Node’s event loop once after each import so pending socket closures can be processed before sync. The measured interval includes this step.
+
 ## Scope
 
 Use synthetic loopback data while the project is experimental. The tests cover the schema produced by Actual 26.12.0. The library adds its own cache tables and does not migrate arbitrary historical Actual schemas. Blood's TLS implementation is experimental and unaudited.
