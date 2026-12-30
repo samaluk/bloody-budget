@@ -7,6 +7,7 @@ test "CLI help and invalid combinations require no credentials or requests" {
         std.sys.Stdio.Capture.clear_stdout()
         let invalid: Vec<Vec<str>> = [
             ["--json", "--password=synthetic-secret", "login"],
+            ["--json", "--encryption-password=synthetic-secret", "download"],
             ["accounts", "create", "--json"],
             ["transactions", "--account", "one", "--json"],
             ["--json", "import", "--account", "one", "--reimport-deleted", "--respect-deletions"],
@@ -34,7 +35,7 @@ test "CLI login accepts one password source, keeps significant spaces and never 
         std.sys.Fs.write_all(fd, " space preserved \r\n")?
         std.sys.Env.Test.set("BLOODY_BUDGET_SERVER", "http://127.0.0.1:3141")
         std.sys.Env.Test.set("BLOODY_BUDGET_PASSWORD_FILE", path)
-        assert password(.None)? == " space preserved "
+        assert credential("BLOODY_BUDGET_PASSWORD", .None)? == .Some(" space preserved ")
         std.sys.Env.Test.set("BLOODY_BUDGET_PASSWORD", "synthetic-secret")
         assert cli_main(["--json", "login"]) == 2
         assert http.ClientStubCtrl.request_count() == 0
@@ -66,6 +67,25 @@ test "CLI terminal output escapes remote control characters while JSON preserves
     assert !human.body.contains("\x1b") && human.body.contains("a\\x1b[Mb\\nc")
     let json = show_transactions(rows, true)
     assert std.json.decode<Vec<actual.Transaction>>(json.body)?[0].notes == rows[0].notes
+}
+
+test "the budget password stays local and ambiguous inputs fail before login" {
+    provide { std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Env.Test, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+        std.sys.Env.Test.set("BLOODY_BUDGET_SERVER", "http://127.0.0.1:3141")
+        std.sys.Env.Test.set("BLOODY_BUDGET_PASSWORD", "server-only")
+        std.sys.Env.Test.set("BLOODY_BUDGET_ENCRYPTION_PASSWORD", "budget-only")
+        std.sys.Env.Test.set("BLOODY_BUDGET_SYNC_ID", "fixture")
+        std.sys.Env.Test.set("BLOODY_BUDGET_DATA_DIR", "cache")
+        assert cli_main(["--json", "--encryption-password-file", "unused", "download"]) == 2
+        assert http.ClientStubCtrl.request_count() == 0
+        http.ClientStubCtrl.on_post("/account/login", 200, r#"{"status":"ok","data":{"token":"token"}}"#)
+        http.ClientStubCtrl.on_get("/sync/list-user-files", 200, r#"{"status":"ok","data":[
+            {"fileId":"file","groupId":"fixture","encryptKeyId":null,"deleted":0}]}"#)
+        assert cli_main(["--json", "download"]) == 1
+        assert http.ClientStubCtrl.request_count() == 2
+        let errors = std.sys.Stdio.Capture.stderr_text()?
+        assert errors.contains("settings do not match") && !errors.contains("budget-only") && !errors.contains("server-only")
+    }
 }
 
 test "CLI reads a typed JSON filter from stdin and uses XDG or an explicit directory" {

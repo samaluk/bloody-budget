@@ -7,6 +7,7 @@ priv struct Options {
     @cli.Command(help: "Budget sync ID or BLOODY_BUDGET_SYNC_ID") priv sync_id: Option<str>
     @cli.Command(help: "Cache directory or BLOODY_BUDGET_DATA_DIR") priv data_dir: Option<str>
     @cli.Command(help: "Private password file or BLOODY_BUDGET_PASSWORD_FILE") priv password_file: Option<str>
+    @cli.Command(help: "Private budget password file or BLOODY_BUDGET_ENCRYPTION_PASSWORD_FILE") priv encryption_password_file: Option<str>
     @cli.Command(help: "Print JSON") priv json: bool
     priv action: Action
 }
@@ -93,12 +94,21 @@ priv fn run(opts: Options) -> str
     let group = opts.sync_id ?? std.sys.Env.var("BLOODY_BUDGET_SYNC_ID") ?? ""
     let login = opts.action is .Login
     if !login && group.is_empty() { fail cli.refuse("Supply --sync-id or set BLOODY_BUDGET_SYNC_ID") }
-    let session = actual.init(actual.Config {
-        server_url: server_url.clone(), password: password(opts.password_file)?,
+    let .Some(password) = credential("BLOODY_BUDGET_PASSWORD", opts.password_file)? else {
+        fail cli.refuse("Set BLOODY_BUDGET_PASSWORD or supply --password-file")
+    }
+    let config = actual.Config {
+        server_url: server_url.clone(), password,
         data_dir: if login { "." } else { data_dir(opts.data_dir)? },
-    })?
+    }
+    defer std.text.zeroize(mut config.password)
+    let encryption: Option<str> = if login { .None } else { credential("BLOODY_BUDGET_ENCRYPTION_PASSWORD", opts.encryption_password_file)? }
+    defer clear_credential(move encryption)
+    let session = actual.init(config)?
+    defer session.shutdown()
     if login { return if opts.json { r#"{"authenticated":true}"# } else { "Authenticated" } }
-    let (budget, opened) = session.open_budget(group)?
+    let (budget, opened) = session.open_budget(group, encryption)?
+    defer budget.shutdown()
     let output = execute(budget, opened, opts.action, opts.json)?
     if output.saved {
         try { let _ = budget.sync()? } catch { _ => fail PendingSync {} }
@@ -140,7 +150,12 @@ priv fn cli_main(args: Vec<str>) -> u8
         actual.Error.Authentication => report(json, 1, "Authentication failed"),
         actual.Error.InvalidConfiguration => report(json, 2, "Check the server URL and data directory. HTTP requires loopback."),
         actual.Error.BudgetNotFound => report(json, 1, "No active budget matched the sync ID"),
-        actual.Error.EncryptedBudget => report(json, 1, "Encrypted budgets are unsupported"),
+        actual.Error.EncryptedBudget => report(json, 1, "Set BLOODY_BUDGET_ENCRYPTION_PASSWORD or supply --encryption-password-file"),
+        actual.Error.InvalidEncryptionPassword => report(json, 1, "Could not verify the budget encryption password"),
+        actual.Error.InvalidEncryptionMetadata => report(json, 1, "Invalid or unsupported budget encryption metadata"),
+        actual.Error.EncryptionMismatch => report(json, 1, "Budget encryption settings do not match"),
+        actual.Error.EncryptionFailed => report(json, 1, "Could not encrypt changes"),
+        actual.Error.DecryptionFailed => report(json, 1, "Could not authenticate encrypted data"),
         actual.Error.Transport => report(json, 1, "Could not reach the Actual server"),
         PendingSync {} => report(json, 1, "Saved locally. Run sync to retry the exchange.", .Some(true)),
         sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation |

@@ -46,7 +46,9 @@ jobs:
         run: |
           mkdir -m 700 "$XDG_CACHE_HOME" "$BLOOD_PKG_CACHE"
           mise exec -- npm run test:cli
+          mise exec -- npm run test:encrypted
           mise exec -- npm test
           mise exec -- npm run test:api
           mise exec -- npm run test:recovery
+          mise exec -- npm run benchmark -- --smoke
       - run: git diff --exit-code -- package.lock bench/package-lock.json

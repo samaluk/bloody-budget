@@ -21,7 +21,7 @@ priv fn accept(receipt: Receipt, wall: i64, final_batch: bool) -> (u64, Option<i
 }
 
 priv fn synchronize(budget: Budget) -> SyncResult
-    needs { http.Client, sql.Db, std.sys.Clock } fails { Error, sql.Error } {
+    needs { http.Client, sql.Db, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.os.Errno } {
     let start = cursor(budget)?
     let result = SyncResult {}
     let previous: Option<i64> = .None
@@ -31,8 +31,8 @@ priv fn synchronize(budget: Budget) -> SyncResult
         loop {
             let end = batch_end(outgoing, offset, BATCH_BYTES)
             let from: view str = if offset == 0 { start } else { outgoing[outgoing.len() - 1].timestamp }
-            let packet = request_bytes(budget.file, budget.group, from, outgoing.view_of()[offset..end])
-            let receipt = exchange(budget.session, move packet)?
+            let packet = request_bytes(budget.file, budget.group, from, outgoing.view_of()[offset..end], budget.encryption)?
+            let receipt = exchange(budget, move packet)?
             let done = end == outgoing.len()
             let (received, diff) = accept(receipt, std.sys.Clock.wall().ns / 1_000_000, done)?
             result.received += received
@@ -51,7 +51,7 @@ priv fn synchronize(budget: Budget) -> SyncResult
 }
 
 priv fn sync_locked(budget: Budget) -> SyncResult
-    needs { http.Client, std.sys.Fs, std.sys.Clock } fails { Error, sql.Error, std.sys.IoError } {
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError, std.os.Errno } {
     let path = database_path(budget)?
     provide { sql.sqlite.Open(path, .{}) } {
         sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
@@ -60,7 +60,7 @@ priv fn sync_locked(budget: Budget) -> SyncResult
 }
 
 pub fn Budget.sync(budget: Budget) -> SyncResult
-    needs { http.Client, std.sys.Fs, std.sys.Clock } fails { Error, sql.Error, std.sys.IoError } {
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError, std.os.Errno } {
     let fd = acquire(budget)?
     defer std.sys.Fs.close_quiet(move fd)
     sync_locked(budget)?

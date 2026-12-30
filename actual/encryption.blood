@@ -1,0 +1,89 @@
+namespace actual
+
+priv struct Encryption {
+    priv id: str
+    priv cipher: std.crypto.AesGcmKey
+}
+
+@derive(std.Json)
+priv struct KeyRequest {
+    @std.Json(rename: "fileId") priv file: str
+}
+
+@derive(std.Json)
+priv struct KeyInfo {
+    priv id: str
+    priv salt: str
+    @std.Json(rename: "test") priv proof: Option<str>
+}
+
+@derive(std.Json)
+priv struct EncryptionMeta {
+    @std.Json(rename: "keyId") priv key: str
+    priv algorithm: str
+    priv iv: str
+    @std.Json(rename: "authTag") priv tag: str
+}
+
+@derive(std.Json)
+priv struct KeyTest {
+    priv value: str
+    priv meta: EncryptionMeta
+}
+
+@derive(std.Json)
+priv struct FileInfo {
+    @std.Json(rename: "fileId") priv file: str
+    @std.Json(rename: "groupId") priv group: str
+    @std.Json(rename: "encryptMeta") priv meta: Option<EncryptionMeta>
+    priv deleted: i64
+}
+
+priv fn from_base64(text: str) -> Vec<u8> fails { Error } {
+    try { std.enc.base64_decode_vec_with(text, .Standard, .Strict)? } catch { _ => fail .InvalidEncryptionMetadata }
+}
+
+priv fn decrypt(key: Encryption, iv: [u8], tag: [u8], move data: Vec<u8>) -> Vec<u8> fails { Error } {
+    if iv.len != std.crypto.AEAD_NONCE_LEN || tag.len != std.crypto.AEAD_TAG_LEN { fail .InvalidEncryptionMetadata }
+    data.push_bytes(tag)
+    let plain = std.bytes.Bytes.new()
+    try { key.cipher.open(iv, [], data, mut plain)? } catch { _ => fail .DecryptionFailed }
+    plain.into_vec()
+}
+
+priv fn decrypt_file(key: Encryption, meta: EncryptionMeta, move data: Vec<u8>) -> Vec<u8> fails { Error } {
+    if meta.key != key.id || meta.algorithm != "aes-256-gcm" { fail .InvalidEncryptionMetadata }
+    decrypt(key, from_base64(meta.iv)?, from_base64(meta.tag)?, move data)?
+}
+
+priv fn derive_key(info: KeyInfo, password: str) -> Encryption fails { Error } {
+    let .Some(proof) = info.proof else { fail .InvalidEncryptionMetadata }
+    let sample = try { std.json.decode<KeyTest>(proof)? } catch { _ => fail .InvalidEncryptionMetadata }
+    if info.salt.len() != 44 || from_base64(info.salt)?.len() != 32 { fail .InvalidEncryptionMetadata }
+    let bytes = try { std.crypto.pbkdf2_hmac_sha512(password, info.salt, 10000, std.crypto.AES256_KEY_LEN)? }
+        catch { _ => fail .InvalidEncryptionMetadata }
+    defer bytes.zeroize()
+    let cipher = try { std.crypto.AesGcmKey.new(bytes)? } catch { _ => fail .InvalidEncryptionMetadata }
+    let key = Encryption { id: info.id.clone(), cipher }
+    errdefer key.cipher.wipe()
+    try { let _ = decrypt_file(key, sample.meta, from_base64(sample.value)?)? } catch {
+        Error.DecryptionFailed => fail .InvalidEncryptionPassword,
+        _ => ?,
+    }
+    key
+}
+
+priv fn unlock(session: Session, remote: RemoteFile, password: Option<str>) -> Option<Encryption>
+    needs { http.Client } fails { Error } {
+    let .Some(id) = remote.key else {
+        if password.is_some() { fail .EncryptionMismatch }
+        return .None
+    }
+    if id.is_empty() { fail .InvalidEncryptionMetadata }
+    let .Some(secret) = password else { fail .EncryptedBudget }
+    if secret.is_empty() { fail .InvalidEncryptionPassword }
+    let request = authorized(session, .Post, "user-get-key")?.with_json(KeyRequest { file: remote.file.clone() })
+    let info = response<KeyInfo>(execute(request.with_max_response_bytes(65536))?)?
+    if info.id != id { fail .EncryptionMismatch }
+    .Some(derive_key(info, secret)?)
+}

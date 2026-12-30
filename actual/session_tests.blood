@@ -13,11 +13,11 @@ test "a password login selects the active group and scopes the token to authenti
             {"fileId":"new","groupId":"chosen","encryptKeyId":null,"deleted":0},
             {"fileId":"locked","groupId":"locked","encryptKeyId":"key","deleted":0}]}"#)
         let session = init(config())?
-        assert resolve_file(session, "chosen")? == "new"
-        let locked: Result<str, Error> = try resolve_file(session, "locked")
-        assert locked == .Err(.EncryptedBudget)
-        let missing: Result<str, Error> = try resolve_file(session, "missing")
-        assert missing == .Err(.BudgetNotFound)
+        assert resolve_file(session, "chosen")?.file == "new"
+        let locked: Result<Option<Encryption>, Error> = try unlock(session, resolve_file(session, "locked")?, .None)
+        assert locked is .Err(.EncryptedBudget)
+        let missing: Result<RemoteFile, Error> = try resolve_file(session, "missing")
+        assert missing is .Err(.BudgetNotFound)
         let requests = http.ClientStubCtrl.requests()
         assert requests[0].headers.get("X-ACTUAL-TOKEN").is_none()
         assert requests[1].headers.get("X-ACTUAL-TOKEN") == .Some("token")

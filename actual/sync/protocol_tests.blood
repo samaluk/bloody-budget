@@ -8,7 +8,7 @@ priv fn sample_message() -> Message {
 
 test "the Actual protobuf request and response preserve UTF-8 bytes" {
     let messages = [sample_message()]
-    let request = request_bytes("file", "group", FIRST, messages)
+    let request = provide { std.sys.Random.Live } { request_bytes("file", "group", FIRST, messages)? }
     assert std.text.to_hex(request) == "${ENVELOPE}120466696c651a0567726f7570322e323032362d30312d30325430333a30343a30352e3030365a2d303030302d61616161616161616161616161616161"
     let receipt = decode_receipt(std.text.from_hex("${ENVELOPE}12127b2268617368223a3231373031383836387d")?)?
     assert receipt.messages == messages && receipt.trie.nodes[0].hash == 217018868

@@ -2,9 +2,11 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "benchmark": "node benchmark.mjs",
     "test": "node oracle.mjs",
     "test:api": "node oracle.mjs --api",
     "test:cli": "node oracle.mjs --cli",
+    "test:encrypted": "node oracle.mjs --encrypted",
     "test:recovery": "node oracle.mjs --recovery"
   },
   "dependencies": {
