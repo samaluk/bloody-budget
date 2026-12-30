@@ -1,0 +1,71 @@
+namespace actual
+
+priv struct Schema {
+    priv columns: Map<str, Set<str>> = Map.new<str, Set<str>>()
+}
+
+@derive(sql.Row)
+priv struct Column {
+    priv name: str
+}
+
+priv fn known_column(mut schema: Schema, table: str, column: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if column == "id" { return false }
+    if !schema.columns.contains(table) {
+        let datasets: Vec<str> = [
+            "account_groups", "accounts", "banks", "categories", "category_groups", "category_mapping",
+            "cleanup_groups", "created_budgets", "custom_reports", "dashboard", "dashboard_pages", "notes",
+            "payee_locations", "payee_mapping", "payees", "pending_transactions", "preferences", "reflect_budgets",
+            "rules", "schedules", "schedules_json_paths", "schedules_next_date", "tags", "transaction_filters",
+            "transactions", "zero_budget_months", "zero_budgets",
+        ]
+        if !datasets.contains(table) { return false }
+        let names = Set.new<str>()
+        let columns = sql"PRAGMA table_info(${sql.ident(table)})".query_as<Column>()?
+        for field in columns { let _ = names.insert(field.name.clone()) }
+        schema.columns.insert(table.clone(), names)
+    }
+    let .Some(names) = schema.columns.get_view(table) else { return false }
+    names.contains("id") && names.contains(column)
+}
+
+priv fn decode_value(text: str) -> Option<sql.Val> fails { Error } {
+    if text == "0:" { return .Some(.Null) }
+    if text.starts_with("S:") { return .Some(.Text(text[2..text.len()].clone())) }
+    if text.starts_with("N:") {
+        let raw = text[2..text.len()]
+        let integer: Option<i64> = try std.num.parse_i64(raw)
+        if integer is .Some(value) { return .Some(.Int(value)) }
+        let real: Option<f64> = try std.num.parse_f64(raw)
+        if real is .Some(number) && number.is_finite() { return .Some(.Real(number)) }
+        fail .InvalidMessage
+    }
+    if !text.contains(":") || text.starts_with("0:") { fail .InvalidMessage }
+    .None
+}
+
+priv fn apply_cell(mut schema: Schema, msg: Message, incoming: bool) needs { sql.Db } fails { sql.Error, Error } {
+    if msg.dataset == "spreadsheet_cells" { return }
+    let known = msg.dataset == "prefs" || known_column(mut schema, msg.dataset, msg.column)?
+    let value: Option<sql.Val> = if known { decode_value(msg.value)? } else { .None }
+    let .Some(data) = value else {
+        if !incoming { fail .InvalidMessage }
+        let _ = sql"INSERT INTO messages_pending (dataset, row, column, timestamp, value)
+            VALUES (${msg.dataset}, ${msg.row}, ${msg.column}, ${msg.timestamp}, ${msg.value})
+            ON CONFLICT(dataset, row, column) DO UPDATE SET timestamp = excluded.timestamp, value = excluded.value
+            WHERE excluded.timestamp > messages_pending.timestamp".exec()?
+        return
+    }
+    if msg.dataset == "prefs" {
+        let _ = sql"INSERT OR REPLACE INTO bb_prefs (id, value) VALUES (${msg.row}, $data)".exec()?
+    } else {
+        let table = sql.ident(msg.dataset)
+        let column = sql.ident(msg.column)
+        let updated = sql"UPDATE $table SET $column = $data WHERE id = ${msg.row}".with_prepare(.Always).exec()?
+        if updated == 0 {
+            let _ = sql"INSERT INTO $table (id, $column) VALUES (${msg.row}, $data)".with_prepare(.Always).exec()?
+        }
+    }
+    let _ = sql"DELETE FROM messages_pending WHERE dataset = ${msg.dataset}
+        AND row = ${msg.row} AND column = ${msg.column} AND timestamp <= ${msg.timestamp}".exec()?
+}

@@ -1,0 +1,50 @@
+name: Blood
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blood-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@52c224d3fd1306f28093070a2459b5ad26d3fcf7
+        with:
+          version: "2026.12.16"
+          sha256: 18b1203efc742337a38bac69d0ad0e083ac1209c1f0f5ba63d69cce79d5cc3c5
+      - run: mise exec -- hk validate
+      - name: Check and test with empty Blood caches
+        env:
+          XDG_CACHE_HOME: ${{ runner.temp }}/native-cache
+          BLOOD_PKG_CACHE: ${{ runner.temp }}/native-packages
+        run: |
+          mkdir -m 700 "$XDG_CACHE_HOME" "$BLOOD_PKG_CACHE"
+          mise exec -- hk check --all
+      - run: git diff --exit-code -- package.lock
+      - name: Install the isolated Actual oracle
+        working-directory: bench
+        run: |
+          mise install
+          mise exec -- npm ci --ignore-scripts --no-audit --no-fund
+      - name: Check a real sync, a lost receipt and an older edit
+        working-directory: bench
+        env:
+          XDG_CACHE_HOME: ${{ runner.temp }}/oracle-cache
+          BLOOD_PKG_CACHE: ${{ runner.temp }}/oracle-packages
+        run: |
+          mkdir -m 700 "$XDG_CACHE_HOME" "$BLOOD_PKG_CACHE"
+          mise exec -- npm test
+          mise exec -- npm run test:recovery
+      - run: git diff --exit-code -- package.lock bench/package-lock.json

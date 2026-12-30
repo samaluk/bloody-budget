@@ -1,0 +1,130 @@
+namespace actual
+
+priv fn sample_zip(directory: str) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, std.sys.IoError, zip.Error } {
+    let path = std.path.join(directory, "seed.sqlite")
+    provide { sql.sqlite.Open(path, .{}) } {
+        sql.exec_script(SAMPLE_SCHEMA)?
+        sql.exec_script("INSERT INTO accounts(id,name) VALUES('one','Everyday');
+            INSERT INTO accounts(id,name,tombstone) VALUES('two','Deleted',1)")?
+    }
+    let archive = zip.Archive.new()
+    archive.put("db.sqlite", std.sys.Fs.read(path)?, .Deflated)?
+    archive.put("metadata.json", r#"{"budgetName":"Fixture","resetClock":true}"#, .Deflated)?
+    archive.to_bytes()
+}
+
+priv fn sample_login() needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.on_post("/actual/account/login", 200, r#"{"status":"ok","data":{"token":"synthetic-token"}}"#)
+    http.ClientStubCtrl.on_get("/actual/sync/list-user-files", 200, r#"{"status":"ok","data":[
+        {"fileId":"file","groupId":"group","encryptKeyId":null,"deleted":0}]}"#)
+}
+
+priv fn sample_receipt(tree: str) needs { http.ClientStubCtrl } {
+    let writer = proto.Writer.new()
+    writer.string(2, tree)
+    http.ClientStubCtrl.on_bytes(.Post, .Exact { path: "/actual/sync/sync" }, 200, writer.finish())
+}
+
+test "a nested budget must pair its database and metadata unambiguously" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let sample = extract(sample_zip(temp.path())?)?
+        let nested = zip.Archive.new()
+        nested.put("fixture/db.sqlite", sample.db, .Stored)?
+        nested.put("elsewhere/metadata.json", r#"{"budgetName":"Wrong"}"#, .Stored)?
+        let mixed: Result<Snapshot, Error> = try extract(nested.to_bytes())
+        assert mixed is .Err(.InvalidArchive)
+        nested.put("fixture/metadata.json", r#"{"budgetName":"Nested"}"#, .Stored)?
+        assert extract(nested.to_bytes())?.name == "Nested"
+        nested.put("elsewhere/db.sqlite", sample.db, .Stored)?
+        let ambiguous: Result<Snapshot, Error> = try extract(nested.to_bytes())
+        assert ambiguous is .Err(.InvalidArchive)
+        nested.put("db.sqlite", sample.db, .Stored)?
+        nested.put("metadata.json", r#"{"budgetName":"Root"}"#, .Stored)?
+        assert extract(nested.to_bytes())?.name == "Root"
+        nested.put("../escape", "bad", .Stored)?
+        let traversal: Result<Snapshot, Error> = try extract(nested.to_bytes())
+        assert traversal is .Err(.InvalidArchive)
+    }
+}
+
+test "an invalid snapshot cannot become a cache and a changed remote identity cannot reuse one" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let settings = config()
+        settings.data_dir = std.path.join(temp.path(), "data")
+        let other = std.path.join(temp.path(), "other.sqlite")
+        provide { sql.sqlite.Open(other, .{}) } { sql.exec_script("CREATE TABLE other(id)")? }
+        let wrong = zip.Archive.new()
+        wrong.put("db.sqlite", std.sys.Fs.read(other)?, .Deflated)?
+        wrong.put("metadata.json", r#"{"budgetName":"Bad"}"#, .Deflated)?
+        sample_login()
+        http.ClientStubCtrl.on_bytes(.Get, .Exact { path: "/actual/sync/download-user-file" }, 200, wrong.to_bytes())
+        let session = init(settings)?
+        let rejected = try { let _ = session.download_budget("group")?; false } catch {
+            Error.InvalidArchive => true,
+            _ => ?,
+        }
+        assert rejected
+        for item in std.sys.Fs.list(settings.data_dir)? { assert item.name.ends_with(".lock") }
+        http.ClientStubCtrl.clear_routes()
+        sample_login()
+        http.ClientStubCtrl.on_bytes(.Get, .Exact { path: "/actual/sync/download-user-file" }, 200, sample_zip(temp.path())?)
+        sample_receipt("{}")
+        let budget = session.download_budget("group")?
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.on_get("/actual/sync/list-user-files", 200, r#"{"status":"ok","data":[
+            {"fileId":"changed","groupId":"group","encryptKeyId":null,"deleted":0}]}"#)
+        let invalid = try { let _ = session.download_budget("group")?; false } catch {
+            Error.InvalidCache => true,
+            _ => ?,
+        }
+        assert invalid && http.ClientStubCtrl.request_count() == 1
+        assert budget.get_accounts()?.len() == 1
+        let path = database_path(budget)?
+        std.sys.Fs.write(path, [])?
+        let corrupt = try { let _ = budget.sync()?; false } catch {
+            Error.InvalidCache => true,
+            _ => ?,
+        }
+        assert corrupt && http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "a busy writer and persistent receipt mismatch preserve the previous cursor" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let settings = config()
+        settings.data_dir = temp.path()
+        sample_login()
+        http.ClientStubCtrl.on_bytes(.Get, .Exact { path: "/actual/sync/download-user-file" }, 200, sample_zip(temp.path())?)
+        sample_receipt("{}")
+        let session = init(settings)?
+        let budget = session.download_budget("group")?
+        let busy = {
+            let held = acquire(budget)?
+            defer std.sys.Fs.close_quiet(move held)
+            try { let _ = budget.sync()?; false } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => true,
+                _ => ?,
+            }
+        }
+        assert busy
+        let path = database_path(budget)?
+        let before = provide { sql.sqlite.Open(path, .{}) } { cursor(budget)? }
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        sample_receipt(r#"{"hash":1}"#)
+        let mismatch = try { let _ = budget.sync()?; false } catch {
+            Error.OutOfSync => true,
+            _ => ?,
+        }
+        assert mismatch && http.ClientStubCtrl.request_count() == 11
+        provide { sql.sqlite.Open(path, .{}) } { assert cursor(budget)? == before }
+    }
+}

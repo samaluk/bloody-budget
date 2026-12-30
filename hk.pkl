@@ -1,0 +1,17 @@
+amends "package://github.com/jdx/hk/releases/download/v2.19.0/hk@2.19.0#/Config.pkl"
+
+local checks = new Mapping<String, Step> {
+  ["blood"] { check = "mise run check" }
+  ["workflows"] { check = "actionlint" }
+  ["toolchain"] { check = "shellcheck tools/clang tools/check-source" }
+}
+
+hooks {
+  ["pre-commit"] {
+    stash = "git"
+    steps = checks
+  }
+  ["check"] {
+    steps = checks
+  }
+}

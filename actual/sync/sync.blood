@@ -1,0 +1,67 @@
+namespace actual
+
+@derive(Copy, Eq, Show)
+pub struct SyncResult {
+    pub sent: u64 = 0
+    pub received: u64 = 0
+    pub rounds: u64 = 0
+}
+
+priv fn accept(receipt: Receipt, wall: i64, final_batch: bool) -> (u64, Option<i64>)
+    needs { sql.Db } fails { sql.Error, Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> (u64, Option<i64>) {
+        let (received, clock) = receive(tx, receipt.messages, wall)?
+        let diff = difference(clock.trie, receipt.trie)
+        if final_batch && diff.is_none() {
+            let next = timestamp(clock.stamp)
+            let _ = tx.exec(sql"UPDATE bb_sync SET since = $next WHERE id = 1 AND since < $next")?
+        }
+        (received, diff)
+    })?
+}
+
+priv fn synchronize(budget: Budget) -> SyncResult
+    needs { http.Client, sql.Db, std.sys.Clock } fails { Error, sql.Error } {
+    let start = cursor(budget)?
+    let result = SyncResult {}
+    let previous: Option<i64> = .None
+    for attempt in 0..100 {
+        let outgoing = since(start)?
+        let offset = 0u64
+        loop {
+            let end = batch_end(outgoing, offset, BATCH_BYTES)
+            let from: view str = if offset == 0 { start } else { outgoing[outgoing.len() - 1].timestamp }
+            let packet = request_bytes(budget.file, budget.group, from, outgoing.view_of()[offset..end])
+            let receipt = exchange(budget.session, move packet)?
+            let done = end == outgoing.len()
+            let (received, diff) = accept(receipt, std.sys.Clock.wall().ns / 1_000_000, done)?
+            result.received += received
+            result.sent += end - offset
+            result.rounds += 1
+            offset = end
+            if !done { continue }
+            let .Some(millis) = diff else { return result }
+            if (attempt >= 10 && diff == previous) || millis > std.i64.MAX / 1_000_000 { fail .OutOfSync }
+            previous = diff
+            start = timestamp(Stamp { millis, counter: 0, node: "0000000000000000" })
+            break
+        }
+    }
+    fail .OutOfSync
+}
+
+priv fn sync_locked(budget: Budget) -> SyncResult
+    needs { http.Client, std.sys.Fs, std.sys.Clock } fails { Error, sql.Error, std.sys.IoError } {
+    let path = database_path(budget)?
+    provide { sql.sqlite.Open(path, .{}) } {
+        sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+        synchronize(budget)?
+    }
+}
+
+pub fn Budget.sync(budget: Budget) -> SyncResult
+    needs { http.Client, std.sys.Fs, std.sys.Clock } fails { Error, sql.Error, std.sys.IoError } {
+    let fd = acquire(budget)?
+    defer std.sys.Fs.close_quiet(move fd)
+    sync_locked(budget)?
+}

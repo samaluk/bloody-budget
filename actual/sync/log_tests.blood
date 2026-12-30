@@ -1,0 +1,134 @@
+namespace actual
+
+priv const SAMPLE_SCHEMA: str = "CREATE TABLE messages_crdt(
+    id INTEGER PRIMARY KEY, timestamp TEXT NOT NULL UNIQUE, dataset TEXT NOT NULL,
+    row TEXT NOT NULL, column TEXT NOT NULL, value BLOB NOT NULL);
+    CREATE INDEX messages_crdt_search ON messages_crdt(dataset,row,column,timestamp);
+    CREATE TABLE messages_clock(id INTEGER PRIMARY KEY, clock TEXT);
+    CREATE TABLE messages_pending(dataset TEXT, row TEXT, column TEXT, timestamp TEXT, value TEXT, PRIMARY KEY(dataset,row,column));
+    CREATE TABLE accounts(id TEXT PRIMARY KEY, name TEXT, tombstone INTEGER DEFAULT 0,
+        closed INTEGER DEFAULT 0, offbudget INTEGER DEFAULT 0, balance_current INTEGER, account_group_id TEXT, sort_order REAL);
+    CREATE TABLE transactions(id TEXT PRIMARY KEY, acct TEXT, amount INTEGER, date INTEGER, sort_order,
+        financial_id TEXT, imported_description TEXT, cleared INTEGER DEFAULT 0, tombstone INTEGER DEFAULT 0, notes TEXT);"
+
+priv fn prepare_log() needs { sql.Db } fails { sql.Error, Error } {
+    sql.exec_script(SAMPLE_SCHEMA)?
+    sql.exec_script("CREATE TABLE bb_prefs (id TEXT PRIMARY KEY, value)")?
+    let clock = Clock { stamp: parse_stamp(EPOCH)?, trie: Trie {} }
+    save_clock(mut clock)?
+}
+
+priv fn merge(messages: [Message]) -> u64 needs { sql.Db } fails { sql.Error, Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> u64 {
+        receive(tx, messages, 1767323112120)?.0
+    })?
+}
+
+test "replay logs older messages once while the latest value for each cell wins" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        prepare_log()?
+        let older = sample_message()
+        let latest = Message { timestamp: SECOND, value: "S:Edited", ..sample_message() }
+        let number = Message { timestamp: THIRD, dataset: "transactions", column: "sort_order", value: "N:100.5", ..sample_message() }
+        let messages = [latest, older, number]
+        assert merge(messages)? == 3
+        assert merge(messages)? == 0
+        assert since(FIRST)?.len() == 2
+        assert sql"SELECT name FROM accounts".scalar<str>()? == "Edited"
+        assert sql"SELECT typeof(sort_order) FROM transactions".scalar<str>()? == "real"
+        assert load_clock()?.trie.nodes[0].hash == 83040529
+        let conflict = Message { value: "S:collision", ..sample_message() }
+        let failed: Option<u64> = try merge([conflict])
+        assert failed.is_none() && load_clock()?.trie.nodes[0].hash == 83040529
+    }
+}
+
+test "invalid numbers roll back the whole batch including the log and clock" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        prepare_log()?
+        let invalid = Message { timestamp: SECOND, value: "N:NaN", ..sample_message() }
+        let failed: Option<u64> = try merge([sample_message(), invalid])
+        assert failed.is_none()
+        assert sql"SELECT count(*) FROM accounts".scalar<i64>()? == 0
+        assert since(EPOCH)?.is_empty()
+        assert timestamp(load_clock()?.stamp) == EPOCH
+    }
+}
+
+test "future fields are deferred without letting remote data address cache internals" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        prepare_log()?
+        let unknown = Message { column: "future", ..sample_message() }
+        let format = Message { timestamp: SECOND, value: "N16:123", ..sample_message() }
+        let internal = Message { timestamp: THIRD, dataset: "messages_clock", row: "1", column: "clock", ..sample_message() }
+        assert merge([unknown, format, internal])? == 3
+        assert sql"SELECT count(*) FROM messages_pending".scalar<i64>()? == 3
+        assert sql"SELECT count(*) FROM accounts".scalar<i64>()? == 0
+        assert load_clock()?.trie.nodes[0].hash == 83040529
+    }
+}
+
+test "local changes are sent in timestamp order and preserve bound text and null values" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        prepare_log()?
+        let name = Change { dataset: "accounts", row: "one", column: "name", value: .Text("O'Reilly") }
+        let clear = Change { value: .Null, ..name.clone() }
+        sql.tx_write(|mut tx: sql.Tx| { record(tx, [name, clear])? })?
+        let log = since(EPOCH)?
+        assert log.len() == 2 && log[1].timestamp > log[0].timestamp
+        assert log[0].value == "S:O'Reilly" && log[1].value == "0:"
+        assert sql"SELECT name FROM accounts".scalar_opt<str>()?.is_none()
+    }
+}
+
+test "a newer readable value supersedes a deferred cell even after an older replay" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        prepare_log()?
+        let future = Message { timestamp: SECOND, value: "N16:123", ..sample_message() }
+        assert merge([future])? == 1
+        assert sql"SELECT value FROM messages_pending".scalar<str>()? == "N16:123"
+        let latest = Message { timestamp: THIRD, value: "S:Current", ..sample_message() }
+        assert merge([latest, sample_message()])? == 2
+        assert sql"SELECT count(*) FROM messages_pending".scalar<i64>()? == 0
+        assert sql"SELECT name FROM accounts".scalar<str>()? == "Current"
+    }
+}
+
+test "an invalid local cell aborts the mutation without publishing a partial change" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        prepare_log()?
+        let name = Change { dataset: "accounts", row: "one", column: "name", value: .Text("Checking") }
+        let invalid = Change { column: "missing", ..name.clone() }
+        let rejected = try {
+            sql.tx_write(|mut tx: sql.Tx| { record(tx, [name, invalid])? })?
+            false
+        } catch {
+            Error.InvalidMessage => true,
+            _ => ?,
+        }
+        assert rejected && since(EPOCH)?.is_empty()
+        assert sql"SELECT count(*) FROM accounts".scalar<i64>()? == 0
+        assert sql"SELECT count(*) FROM messages_pending".scalar<i64>()? == 0
+        assert timestamp(load_clock()?.stamp) == EPOCH
+    }
+}
+
+test "only a matching final receipt advances the durable cursor" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        prepare_log()?
+        sql.exec_script("CREATE TABLE bb_sync(id INTEGER PRIMARY KEY, since TEXT)")?
+        let _ = sql"INSERT INTO bb_sync VALUES(1, $EPOCH)".exec()?
+        let response = Receipt { messages: [sample_message()], trie: Trie {} }
+        insert_stamp(mut response.trie, parse_stamp(FIRST)?)
+        let wall = parse_stamp(THIRD)?.millis
+        let (added, diff) = accept(response, wall, false)?
+        assert added == 1 && diff.is_none()
+        assert sql"SELECT since FROM bb_sync".scalar<str>()? == EPOCH
+        let _ = accept(Receipt { messages: [], trie: Trie {} }, wall, true)?
+        assert sql"SELECT since FROM bb_sync".scalar<str>()? == EPOCH
+        let (duplicates, mismatch) = accept(response, wall, true)?
+        assert duplicates == 0 && mismatch.is_none()
+        assert sql"SELECT since FROM bb_sync".scalar<str>()? == timestamp(load_clock()?.stamp)
+        assert sql"SELECT since FROM bb_sync".scalar<str>()? > FIRST
+    }
+}

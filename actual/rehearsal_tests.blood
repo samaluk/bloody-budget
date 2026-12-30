@@ -1,0 +1,106 @@
+namespace actual
+
+@derive(std.Json)
+priv struct Trial {
+    priv port: u16
+    priv password: str
+    priv group: str
+    priv directory: str
+    priv phase: str
+}
+
+priv fn import_transactions(budget: Budget, account: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error, sql.Error, std.sys.IoError, std.os.Errno } {
+    let lock = acquire(budget)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let path = database_path(budget)?
+    let row = std.Uuid.v4()?.text()
+    let sort = std.sys.Clock.wall().ns / 1_000_000
+    let fields: Vec<(str, sql.Val)> = [
+        ("acct", sql.text(account)), ("financial_id", .Text("bank-1")), ("amount", .Int(-1234)),
+        ("date", .Int(20260605)), ("cleared", .Bool(true)), ("sort_order", .Int(sort)),
+        ("imported_description", .Text("Café Ñandú")),
+    ]
+    let changes = [Change { dataset: "transactions", row: row.clone(), column: field.0.clone(), value: field.1.clone() } for field in fields]
+    provide { sql.sqlite.Open(path, .{}) } {
+        sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+        let _ = cursor(budget)?
+        sql.tx_write(|mut tx: sql.Tx| -> bool {
+            let existing = tx.scalar_opt<str>(sql"SELECT id FROM transactions WHERE acct = $account AND financial_id = 'bank-1'")?
+            if existing.is_none() { record(tx, changes)? }
+            existing.is_none()
+        })?
+    }
+}
+
+priv fn live_trial(trial: Trial)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { Error, sql.Error, std.sys.IoError, std.os.Errno } {
+    let session = init(Config {
+        server_url: "http://127.0.0.1:${trial.port}", password: trial.password.clone(), data_dir: trial.directory.clone(),
+    })?
+    let budget = session.download_budget(trial.group)?
+    let accounts = budget.get_accounts()?
+    assert accounts.len() == 1 && accounts[0].name == "Everyday"
+    assert accounts[0].offbudget == (trial.phase == "repair")
+    let added = import_transactions(budget, accounts[0].id)?
+    assert added == (trial.phase == "import" || trial.phase == "interrupt")
+    if trial.phase == "interrupt" {
+        let failed = try { let _ = budget.sync()?; false } catch {
+            Error.Http { status: 503 } => true,
+            _ => ?,
+        }
+        assert failed
+        return
+    }
+    let result = budget.sync()?
+    assert result.sent == (if added { 7 } else { 0 }) && result.received == 0
+    assert budget.sync()? == SyncResult { rounds: 1 }
+    if !added {
+        let path = database_path(budget)?
+        provide { sql.sqlite.Open(path, .{}) } {
+            assert sql"SELECT notes FROM transactions WHERE financial_id = 'bank-1'".scalar<str>()? == "Edited in Actual"
+        }
+    }
+}
+
+@tag("oracle")
+@timeout(ms: 60000)
+test "a downloaded budget supports an idempotent native import and incremental sync" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("BLOODY_BUDGET_TRIAL") is .Some(input) {
+            provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+                live_trial(std.json.decode<Trial>(input)?)?
+            }
+        } else {
+            provide { http.Client.Stub(.empty()) } {
+                let temp = std.r#test.TempDir.new()?
+                defer temp.close_quiet()
+                let settings = config()
+                settings.data_dir = temp.path()
+                sample_login()
+                http.ClientStubCtrl.on_bytes(.Get, .Exact { path: "/actual/sync/download-user-file" }, 200, sample_zip(temp.path())?)
+                sample_receipt("{}")
+                let session = init(settings)?
+                let budget = session.download_budget("group")?
+                let accounts = budget.get_accounts()?
+                assert accounts.len() == 1 && accounts[0].name == "Everyday"
+                assert import_transactions(budget, accounts[0].id)?
+                assert !import_transactions(budget, accounts[0].id)?
+                let tree = ""
+                let path = database_path(budget)?
+                provide { sql.sqlite.Open(path, .{}) } {
+                    append_trie(mut tree, load_clock()?.trie, 0)
+                }
+                http.ClientStubCtrl.clear_routes()
+                sample_login()
+                sample_receipt(tree)
+                assert budget.sync()? == SyncResult { sent: 7, rounds: 1 }
+                let reopened = session.download_budget("group")?
+                assert reopened.sync()? == SyncResult { rounds: 1 }
+                assert http.ClientStubCtrl.requests().len() == 8
+            }
+        }
+    }
+}

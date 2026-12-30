@@ -1,0 +1,38 @@
+namespace actual
+
+priv const FIRST: str = "2026-01-02T03:04:05.006Z-0000-aaaaaaaaaaaaaaaa"
+priv const SECOND: str = "2026-01-02T03:04:05.006Z-0001-aaaaaaaaaaaaaaaa"
+priv const THIRD: str = "2026-01-02T03:05:12.120Z-0000-bbbbbbbbbbbbbbbb"
+
+test "the hybrid clock orders concurrent sends, receives and a wall clock moving backwards" {
+    let clock = parse_stamp(FIRST)?
+    assert clock.millis == 1767323045006
+    advance(mut clock, clock.millis - 1, .None)?
+    assert timestamp(clock) == SECOND
+    advance(mut clock, clock.millis, .Some(parse_stamp(SECOND)?))?
+    assert clock.counter == 2
+    advance(mut clock, clock.millis, .Some(parse_stamp(THIRD)?))?
+    assert timestamp(clock) == "2026-01-02T03:05:12.120Z-0001-aaaaaaaaaaaaaaaa"
+    advance(mut clock, clock.millis + 1, .Some(parse_stamp(FIRST)?))?
+    assert timestamp(clock) == "2026-01-02T03:05:12.121Z-0000-aaaaaaaaaaaaaaaa"
+}
+
+test "overflow and excessive drift leave the last good timestamp intact" {
+    let clock = parse_stamp("2026-01-02T03:04:05.006Z-FFFF-aaaaaaaaaaaaaaaa")?
+    let before = clock.clone()
+    let overflow: Result<(), Error> = try advance(mut clock, clock.millis, .None)
+    assert overflow == .Err(.CounterOverflow)
+    let drift: Result<(), Error> = try advance(mut clock, clock.millis - 300001, .None)
+    assert drift == .Err(.ClockDrift)
+    assert clock == before
+}
+
+test "only canonical message timestamps are comparable as text" {
+    assert timestamp(parse_stamp(EPOCH)?) == EPOCH
+    let bad: Vec<str> = ["", FIRST.replace("006Z", "006z"), FIRST.replace("0000-", "-001-"),
+        FIRST.replace("01-02", "02-30"), FIRST.replace("aa", "ñ"), FIRST.replace("aaaa", "000!")]
+    for input in bad {
+        let parsed: Result<Stamp, Error> = try parse_stamp(input)
+        assert parsed == .Err(.InvalidTimestamp)
+    }
+}

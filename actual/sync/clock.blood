@@ -1,0 +1,49 @@
+namespace actual
+
+priv const EPOCH: str = "1970-01-01T00:00:00.000Z-0000-0000000000000000"
+
+@derive(Eq)
+priv struct Stamp {
+    priv millis: i64
+    priv counter: u64
+    priv node: str
+}
+
+priv fn timestamp(stamp: Stamp) -> str {
+    let second = std.time.format_rfc3339(std.time.Timestamp { ns: stamp.millis / 1000 * 1_000_000_000 })
+    let fraction = "${1000 + stamp.millis % 1000}"
+    "${second[0..19]}.${fraction[1..4]}Z-${std.text.fmt_hex_u64_upper(stamp.counter, 4)}-${stamp.node}"
+}
+
+priv fn parse_stamp(text: str) -> Stamp fails { Error } {
+    if text.len() != 46 || !std.text.is_ascii(text) { fail .InvalidTimestamp }
+    let instant = try { std.time.parse_rfc3339(text[0..24])? } catch {
+        std.Malformed { .. } => fail .InvalidTimestamp,
+    }
+    let count: Option<u64> = try std.num.parse_u64_radix(text[25..29], 16)
+    let .Some(counter) = count else { fail .InvalidTimestamp }
+    let bytes: [u8] = text
+    for i in 30..46 {
+        if !std.text.is_ascii_hexdigit(bytes[i]) { fail .InvalidTimestamp }
+    }
+    let stamp = Stamp { millis: instant.ns / 1_000_000, counter, node: text[30..46].clone() }
+    if instant.ns < 0 || timestamp(stamp) != text { fail .InvalidTimestamp }
+    stamp
+}
+
+priv fn advance(mut clock: Stamp, wall: i64, remote: Option<Stamp>) fails { Error } {
+    let millis = std.num.max(wall, clock.millis)
+    let counter = if millis == clock.millis { clock.counter + 1 } else { 0 }
+    if remote is .Some(other) {
+        if other.millis > millis {
+            millis = other.millis
+            counter = other.counter + 1
+        } else if other.millis == millis {
+            counter = std.num.max(counter, other.counter + 1)
+        }
+    }
+    if wall < 0 || millis - wall > 300_000 { fail .ClockDrift }
+    if counter > 0xffff { fail .CounterOverflow }
+    clock.millis = millis
+    clock.counter = counter
+}

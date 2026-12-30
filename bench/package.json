@@ -1,0 +1,13 @@
+{
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node oracle.mjs",
+    "test:recovery": "node oracle.mjs --recovery"
+  },
+  "dependencies": {
+    "@actual-app/api": "26.12.0",
+    "@actual-app/crdt": "3.1.4",
+    "@actual-app/sync-server": "26.12.0"
+  }
+}

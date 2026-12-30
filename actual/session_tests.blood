@@ -1,0 +1,43 @@
+namespace actual
+
+priv fn config() -> Config {
+    Config { server_url: "http://127.0.0.1:9000/actual/", data_dir: "cache", password: "synthetic" }
+}
+
+test "a password login selects the active group and scopes the token to authenticated requests" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/actual/account/login", 200, r#"{"status":"ok","data":{"token":"token"}}"#)
+        http.ClientStubCtrl.on_get("/actual/sync/list-user-files", 200, r#"{"status":"ok","data":[
+            {"fileId":"old","groupId":"chosen","encryptKeyId":null,"deleted":1},
+            {"fileId":"other","groupId":null,"encryptKeyId":null,"deleted":0},
+            {"fileId":"new","groupId":"chosen","encryptKeyId":null,"deleted":0},
+            {"fileId":"locked","groupId":"locked","encryptKeyId":"key","deleted":0}]}"#)
+        let session = init(config())?
+        assert resolve_file(session, "chosen")? == "new"
+        let locked: Result<str, Error> = try resolve_file(session, "locked")
+        assert locked == .Err(.EncryptedBudget)
+        let missing: Result<str, Error> = try resolve_file(session, "missing")
+        assert missing == .Err(.BudgetNotFound)
+        let requests = http.ClientStubCtrl.requests()
+        assert requests[0].headers.get("X-ACTUAL-TOKEN").is_none()
+        assert requests[1].headers.get("X-ACTUAL-TOKEN") == .Some("token")
+        assert requests.len() == 4
+    }
+}
+
+test "invalid destinations, failed auth and malformed logins never return a usable session" {
+    provide { http.Client.Stub(.empty()) } {
+        let settings = config()
+        settings.server_url = "http://example.invalid"
+        let unsafe_url: Result<Session, Error> = try init(settings)
+        assert unsafe_url is .Err(.InvalidConfiguration)
+        assert http.ClientStubCtrl.request_count() == 0
+        http.ClientStubCtrl.on_post("/actual/account/login", 400, "secret")
+        let rejected: Result<Session, Error> = try init(config())
+        assert rejected is .Err(.Authentication)
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/actual/account/login", 200, r#"{"status":"ok","data":{"token":"bad\r\nheader"}}"#)
+        let malformed: Result<Session, Error> = try init(config())
+        assert malformed is .Err(.InvalidResponse)
+    }
+}

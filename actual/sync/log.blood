@@ -1,0 +1,106 @@
+namespace actual
+
+priv struct Clock {
+    priv stamp: Stamp
+    priv trie: Trie
+}
+
+@derive(std.Json)
+priv struct StoredClock {
+    priv timestamp: str
+    priv merkle: std.json.Value
+}
+
+priv fn load_clock() -> Clock needs { sql.Db } fails { sql.Error, Error } {
+    let text = sql"SELECT clock FROM messages_clock WHERE id = 1".scalar<str>()?
+    let clock = try { std.json.decode<StoredClock>(text)? } catch { std.json.Bad { .. } => fail .InvalidCache }
+    Clock { stamp: parse_stamp(clock.timestamp)?, trie: parse_trie(clock.merkle)? }
+}
+
+priv fn save_clock(mut clock: Clock) needs { sql.Db } fails { sql.Error } {
+    prune(mut clock.trie, 0)
+    let text = "{\"timestamp\":\"${timestamp(clock.stamp)}\",\"merkle\":"
+    append_trie(mut text, clock.trie, 0)
+    text.push("}")
+    let _ = sql"INSERT OR REPLACE INTO messages_clock (id, clock) VALUES (1, $text)".exec()?
+}
+
+priv fn since(cursor: str) -> Vec<Message> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT timestamp, dataset, row, column, value FROM messages_crdt
+        WHERE timestamp > $cursor ORDER BY timestamp".query_as<Message>()?
+}
+
+priv fn newer_value(msg: Message) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT 1 FROM messages_crdt
+        WHERE dataset = ${msg.dataset} AND row = ${msg.row} AND column = ${msg.column}
+        AND timestamp > ${msg.timestamp} LIMIT 1".scalar_opt<i64>()?.is_some()
+}
+
+priv fn log_message(msg: Message) -> bool needs { sql.Db } fails { sql.Error, Error } {
+    let written = sql"INSERT INTO messages_crdt (timestamp, dataset, row, column, value)
+        VALUES (${msg.timestamp}, ${msg.dataset}, ${msg.row}, ${msg.column}, ${msg.value})
+        ON CONFLICT(timestamp) DO NOTHING".exec()?
+    if written != 0 { return true }
+    let previous = sql"SELECT timestamp, dataset, row, column, value FROM messages_crdt
+        WHERE timestamp = ${msg.timestamp}".query_one<Message>()?
+    if previous != msg { fail .TimestampCollision }
+    false
+}
+
+priv fn receive(tx: sql.Tx, messages: [Message], wall: i64) -> (u64, Clock) needs { sql.Db } fails { sql.Error, Error } {
+    provide { sql.InTx(tx.id()) } {
+        let clock = load_clock()?
+        let schema = Schema {}
+        let latest = ""
+        let added = 0u64
+        for msg in messages {
+            if !log_message(msg)? { continue }
+            let stamp = parse_stamp(msg.timestamp)?
+            if !newer_value(msg)? { apply_cell(mut schema, msg, true)? }
+            insert_stamp(mut clock.trie, stamp)
+            if msg.timestamp > latest { latest = msg.timestamp.clone() }
+            added += 1
+        }
+        if added > 0 {
+            advance(mut clock.stamp, wall, .Some(parse_stamp(latest)?))?
+            save_clock(mut clock)?
+        }
+        (added, clock)
+    }
+}
+
+priv struct Change {
+    priv dataset: str
+    priv row: str
+    priv column: str
+    priv value: sql.Val
+}
+
+priv fn encode_value(value: sql.Val) -> str fails { Error } {
+    match value {
+        .Null => "0:",
+        .Text(text) => "S:$text",
+        .Int(number) => "N:$number",
+        .Real(number) if number.is_finite() => "N:$number",
+        .Bool(flag) => if flag { "N:1" } else { "N:0" },
+        _ => fail .InvalidMessage,
+    }
+}
+
+priv fn record(tx: sql.Tx, changes: [Change]) needs { sql.Db, std.sys.Clock } fails { sql.Error, Error } {
+    provide { sql.InTx(tx.id()) } {
+        let clock = load_clock()?
+        let schema = Schema {}
+        for cell in changes {
+            advance(mut clock.stamp, std.sys.Clock.wall().ns / 1_000_000, .None)?
+            let msg = Message {
+                timestamp: timestamp(clock.stamp), dataset: cell.dataset.clone(), row: cell.row.clone(),
+                column: cell.column.clone(), value: encode_value(cell.value)?,
+            }
+            if !log_message(msg)? { fail .TimestampCollision }
+            apply_cell(mut schema, msg, false)?
+            insert_stamp(mut clock.trie, clock.stamp)
+        }
+        save_clock(mut clock)?
+    }
+}

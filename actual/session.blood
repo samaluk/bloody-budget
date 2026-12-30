@@ -1,0 +1,111 @@
+namespace actual
+
+pub struct Config {
+    pub server_url: str
+    pub password: str
+    pub data_dir: str
+}
+
+pub struct Session {
+    priv url: str
+    priv token: str
+    priv data_dir: str
+}
+
+@derive(std.Json)
+priv struct Login {
+    priv password: str
+    @std.Json(rename: "loginMethod") priv method: str = "password"
+}
+
+@derive(std.Json)
+priv struct Auth {
+    priv token: str
+}
+
+@derive(std.Json)
+priv struct Response<T> {
+    priv status: str
+    priv data: T
+}
+
+@derive(std.Json)
+priv struct RemoteFile {
+    @std.Json(rename: "fileId") priv file: str
+    @std.Json(rename: "groupId") priv group: Option<str>
+    @std.Json(rename: "encryptKeyId") priv key: Option<str>
+    priv deleted: i64
+}
+
+priv fn execute(move request: http.ClientRequest) -> Vec<u8> needs { http.Client } fails { Error } {
+    let response = try { http.Client.execute(request)? } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => fail .Transport,
+    }
+    if response.status == 401 || response.status == 403 { fail .Authentication }
+    if !response.is_ok() { fail .Http { status: response.status } }
+    response.body
+}
+
+priv fn response<T: std.Json>(bytes: [u8]) -> T fails { Error } {
+    let value = try { std.json.decode_bytes<Response<T>>(bytes)? } catch {
+        std.json.Bad { .. } => fail .InvalidResponse,
+    }
+    if value.status != "ok" { fail .InvalidResponse }
+    value.data
+}
+
+pub fn init(config: Config) -> Session needs { http.Client } fails { Error } {
+    let url = config.server_url.clone()
+    let parsed = try { http.parse_url(url)? } catch { http.BadUrl { .. } => fail .InvalidConfiguration }
+    if config.password.is_empty() || config.data_dir.is_empty() || url.contains("?") || url.contains("#") {
+        fail .InvalidConfiguration
+    }
+    if parsed.scheme == .Http && parsed.host != "127.0.0.1" && parsed.host != "localhost" && parsed.host != "::1" {
+        fail .InvalidConfiguration
+    }
+    while url.ends_with("/") { url = url[0..url.len() - 1].clone() }
+    let login = http.ClientRequest.post("$url/account/login")
+        .with_json(Login { password: config.password.clone() })
+        .with_timeout(http.ClientTimeout { total_ms: 5000 })
+    let body = try { execute(move login)? } catch {
+        Error.Http { status: 400 } => fail .Authentication,
+        _ => ?,
+    }
+    let auth = response<Auth>(body)?
+    if auth.token.is_empty() || auth.token.contains("\n") || auth.token.contains("\r") { fail .InvalidResponse }
+    Session { url, token: auth.token, data_dir: config.data_dir.clone() }
+}
+
+priv fn authorized(session: Session, method: http.Method, endpoint: str) -> http.ClientRequest fails { Error } {
+    let request = http.ClientRequest.new(method, "${session.url}/sync/$endpoint")
+    try { request.with_header("X-ACTUAL-TOKEN", session.token)? } catch { _ => fail .InvalidResponse }
+}
+
+priv fn resolve_file(session: Session, group: str) -> str needs { http.Client } fails { Error } {
+    if group.is_empty() { fail .InvalidConfiguration }
+    let request = authorized(session, .Get, "list-user-files")?
+    let files = response<Vec<RemoteFile>>(execute(move request)?)?
+    let selected = ""
+    for file in files {
+        let .Some(candidate) = file.group else { continue }
+        if file.deleted != 0 || candidate != group { continue }
+        if !selected.is_empty() || file.file.is_empty() { fail .InvalidResponse }
+        if file.key is .Some(id) && !id.is_empty() { fail .EncryptedBudget }
+        selected = file.file.clone()
+    }
+    if selected.is_empty() { fail .BudgetNotFound }
+    selected
+}
+
+priv fn download(session: Session, file: str) -> Vec<u8> needs { http.Client } fails { Error } {
+    let request = authorized(session, .Get, "download-user-file")?
+    let get = try { request.with_header("X-ACTUAL-FILE-ID", file)? } catch { _ => fail .InvalidResponse }
+    execute(get.with_max_response_bytes(MAX_ARCHIVE))?
+}
+
+priv fn exchange(session: Session, move packet: Vec<u8>) -> Receipt needs { http.Client } fails { Error } {
+    let request = authorized(session, .Post, "sync")?
+    let post = try { request.with_header("Content-Type", "application/actual-sync")? } catch { _ => fail .InvalidConfiguration }
+    let bytes = execute(post.with_bytes_body(move packet).with_max_response_bytes(MAX_RESPONSE))?
+    decode_receipt(bytes)?
+}

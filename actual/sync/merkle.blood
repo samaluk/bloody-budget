@@ -1,0 +1,129 @@
+namespace actual
+
+@derive(Copy)
+priv struct Node {
+    priv hash: i64 = 0
+    priv children: [u64; 3] = [0, 0, 0]
+}
+
+priv struct Trie {
+    priv nodes: Vec<Node> = [Node {}]
+}
+
+priv fn mix(word: u32) -> u32 {
+    word.wrapping_mul(0xcc9e2d51).rotate_left(15).wrapping_mul(0x1b873593)
+}
+
+priv fn murmur3(stamp: [u8]) -> i64 requires stamp.len == 46 {
+    let hash = 0u32
+    for i in 0..11 {
+        hash ^= mix(std.bytes.load_u32_le(stamp, i * 4))
+        hash = hash.rotate_left(13).wrapping_mul(5).wrapping_add(0xe6546b64)
+    }
+    hash ^= mix(std.bytes.load_u16_le(stamp, 44).to_u32()) ^ 46
+    hash = (hash ^ (hash >> 16)).wrapping_mul(0x85ebca6b)
+    hash = (hash ^ (hash >> 13)).wrapping_mul(0xc2b2ae35)
+    hash ^= hash >> 16
+    (hash ^ 0x80000000).to_i64() - 2147483648
+}
+
+priv fn insert_stamp(mut trie: Trie, stamp: Stamp) {
+    let minute = stamp.millis / 60000
+    let scale = 1i64
+    while scale <= minute / 3 { scale *= 3 }
+    let hash = murmur3(timestamp(stamp))
+    let index = 0u64
+    trie.nodes[index].hash ^= hash
+    while scale > 0 {
+        let digit = (minute / scale % 3).to_u64()
+        let child = trie.nodes[index].children[digit]
+        if child == 0 {
+            child = trie.nodes.len()
+            trie.nodes.push(Node {})
+            trie.nodes[index].children[digit] = child
+        }
+        trie.nodes[child].hash ^= hash
+        index = child
+        scale /= 3
+    }
+}
+
+priv fn parse_node(mut trie: Trie, value: std.json.Value, index: u64, depth: u64) fails { Error } {
+    if !value.is_object() || depth > 18 { fail .InvalidMerkle }
+    if depth == 0 && value.len() == 0 { return }
+    let .Some(raw) = value.get_view("hash") else { fail .InvalidMerkle }
+    let .Some(hash) = raw.as_i64() else { fail .InvalidMerkle }
+    if hash < -2147483648 || hash > 2147483647 { fail .InvalidMerkle }
+    trie.nodes[index].hash = hash
+    let fields = 1u64
+    for digit in 0..3 {
+        if value.get_view("$digit") is .Some(branch) {
+            let child = trie.nodes.len()
+            trie.nodes.push(Node {})
+            trie.nodes[index].children[digit] = child
+            parse_node(mut trie, branch, child, depth + 1)?
+            fields += 1
+        }
+    }
+    if fields != value.len() { fail .InvalidMerkle }
+}
+
+priv fn parse_trie(value: std.json.Value) -> Trie fails { Error } {
+    let trie = Trie {}
+    parse_node(mut trie, value, 0, 0)?
+    trie
+}
+
+priv fn prune(mut trie: Trie, index: u64) {
+    if trie.nodes[index].hash == 0 { return }
+    if trie.nodes[index].children[1] != 0 && trie.nodes[index].children[2] != 0 {
+        trie.nodes[index].children[0] = 0
+    }
+    for digit in 0..3 {
+        let child = trie.nodes[index].children[digit]
+        if child != 0 { prune(mut trie, child) }
+    }
+}
+
+priv fn append_trie(mut text: str, trie: Trie, index: u64) {
+    let node = trie.nodes[index]
+    text.push("{\"hash\":${node.hash}")
+    for digit in 0..3 {
+        let child = node.children[digit]
+        if child == 0 { continue }
+        text.push(",\"$digit\":")
+        append_trie(mut text, trie, child)
+    }
+    text.push("}")
+}
+
+priv fn difference(local: Trie, remote: Trie) -> Option<i64> {
+    if local.nodes[0].hash == remote.nodes[0].hash { return .None }
+    let a = 0u64
+    let b = 0u64
+    let minute = 0i64
+    let depth = 0u64
+    loop {
+        let found = false
+        for digit in 0..3 {
+            let left = local.nodes[a].children[digit]
+            let right = remote.nodes[b].children[digit]
+            if left == 0 && right == 0 { continue }
+            if left == 0 || right == 0 { break }
+            if local.nodes[left].hash != remote.nodes[right].hash {
+                a = left
+                b = right
+                minute = minute * 3 + digit.to_i64()
+                depth += 1
+                found = true
+                break
+            }
+        }
+        if !found { break }
+    }
+    while depth < 16 {
+        minute *= 3
+        depth += 1
+    }
+    .Some(minute * 60000)
+}

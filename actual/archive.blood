@@ -1,0 +1,50 @@
+namespace actual
+
+priv const MAX_ARCHIVE: u64 = 500 * 1024 * 1024
+
+@derive(std.Json)
+priv struct Metadata {
+    @std.Json(rename: "budgetName") priv name: str
+}
+
+priv struct Snapshot {
+    priv db: Vec<u8>
+    priv name: str
+}
+
+priv fn archive_directory(archive: zip.Archive) -> str fails { Error } {
+    let seen = Set.new<str>()
+    let nested = Vec.new<str>()
+    for entry in archive.entries() {
+        let path = entry.path
+        let bytes: [u8] = path
+        if path.starts_with("/") || path.contains("\\") || path.split("/").contains("..")
+            || (bytes.len >= 2 && std.text.is_ascii_alpha(bytes[0]) && bytes[1] == 58)
+            || !seen.insert(std.text.lower(path)) {
+            fail .InvalidArchive
+        }
+        if path.ends_with("/db.sqlite") {
+            let dir = path[0..path.len() - "db.sqlite".len()]
+            if archive.find("${dir}metadata.json").is_some() { nested.push(dir.clone()) }
+        }
+    }
+    if archive.find("db.sqlite").is_some() && archive.find("metadata.json").is_some() { return "" }
+    if nested.len() != 1 { fail .InvalidArchive }
+    nested[0].clone()
+}
+
+priv fn extract(bytes: [u8]) -> Snapshot fails { Error } {
+    let options = zip.Options {
+        max_entries: 16384, max_archive_bytes: MAX_ARCHIVE, max_entry_bytes: MAX_ARCHIVE,
+        max_inflate_bytes: MAX_ARCHIVE, max_inflated_bytes: MAX_ARCHIVE,
+    }
+    let archive = try { zip.Archive.from_bytes_with(bytes, options)? } catch { _ => fail .InvalidArchive }
+    let dir = archive_directory(archive)?
+    let name = try {
+        let meta = archive.bytes("${dir}metadata.json", zip.Options { max_inflate_bytes: 1024 * 1024, ..options })?
+        std.json.decode_bytes<Metadata>(meta)?.name
+    } catch { _ => fail .InvalidArchive }
+    let db = try { archive.bytes("${dir}db.sqlite", options)? } catch { _ => fail .InvalidArchive }
+    if db.len() < 100 || !std.bytes.starts_with(db, "SQLite format 3\0") { fail .InvalidArchive }
+    Snapshot { db, name }
+}
