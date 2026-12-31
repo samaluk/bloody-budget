@@ -54,7 +54,7 @@ priv fn merge(messages: [Message]) -> u64 needs { sql.Db } fails { sql.Error, Er
 }
 
 test "replay logs older messages once while the latest value for each cell wins" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         prepare_log()?
         let older = sample_message()
         let latest = Message { timestamp: SECOND, value: "S:Edited", ..sample_message() }
@@ -73,7 +73,7 @@ test "replay logs older messages once while the latest value for each cell wins"
 }
 
 test "invalid numbers roll back the whole batch including the log and clock" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         prepare_log()?
         let invalid = Message { timestamp: SECOND, value: "N:NaN", ..sample_message() }
         let failed: Option<u64> = try merge([sample_message(), invalid])
@@ -85,7 +85,7 @@ test "invalid numbers roll back the whole batch including the log and clock" {
 }
 
 test "future fields are deferred without letting remote data address cache internals" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         prepare_log()?
         let unknown = Message { column: "future", ..sample_message() }
         let format = Message { timestamp: SECOND, value: "N16:123", ..sample_message() }
@@ -98,7 +98,7 @@ test "future fields are deferred without letting remote data address cache inter
 }
 
 test "local changes are sent in timestamp order and preserve bound text and null values" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         prepare_log()?
         let name = Change { dataset: "accounts", row: "one", column: "name", value: .Text("O'Reilly") }
         let clear = Change { value: .Null, ..name.clone() }
@@ -111,7 +111,7 @@ test "local changes are sent in timestamp order and preserve bound text and null
 }
 
 test "a newer readable value supersedes a deferred cell even after an older replay" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         prepare_log()?
         let future = Message { timestamp: SECOND, value: "N16:123", ..sample_message() }
         assert merge([future])? == 1
@@ -124,7 +124,7 @@ test "a newer readable value supersedes a deferred cell even after an older repl
 }
 
 test "an invalid local cell aborts the mutation without publishing a partial change" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         prepare_log()?
         let name = Change { dataset: "accounts", row: "one", column: "name", value: .Text("Checking") }
         let invalid = Change { column: "missing", ..name.clone() }
@@ -143,7 +143,7 @@ test "an invalid local cell aborts the mutation without publishing a partial cha
 }
 
 test "only a matching final receipt advances the durable cursor" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         prepare_log()?
         sql.exec_script("CREATE TABLE bb_sync(id INTEGER PRIMARY KEY, since TEXT)")?
         let _ = sql"INSERT INTO bb_sync VALUES(1, $EPOCH)".exec()?

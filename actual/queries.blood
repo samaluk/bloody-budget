@@ -140,7 +140,7 @@ priv fn select_transactions(query: TransactionQuery, page: TransactionPage) -> V
 }
 
 pub fn Budget.query_transactions(budget: Budget, query: TransactionQuery = .{}, page: TransactionPage = .{}) -> Vec<Transaction>
-    needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError } {
     provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
         let _ = cursor(budget)?
         sql.tx(|mut tx: sql.Tx| -> Vec<Transaction> {
@@ -150,7 +150,7 @@ pub fn Budget.query_transactions(budget: Budget, query: TransactionQuery = .{}, 
 }
 
 pub fn Budget.transaction_totals(budget: Budget, query: TransactionQuery = .{}) -> TransactionTotals
-    needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError } {
     let (filter, _) = transaction_filters(query, true)?
     provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
         let _ = cursor(budget)?
@@ -159,7 +159,7 @@ pub fn Budget.transaction_totals(budget: Budget, query: TransactionQuery = .{}) 
 }
 
 pub fn Budget.group_transactions(budget: Budget, by: TransactionGroup, query: TransactionQuery = .{}) -> Vec<TransactionBucket>
-    needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError } {
     let (filter, _) = transaction_filters(query, true)?
     let field = match by {
         .Account => sql"account",

@@ -118,7 +118,7 @@ priv fn transaction(move row: Entry) -> Transaction fails { Error } {
 }
 
 pub fn Budget.get_transactions(budget: Budget, account: str, start_date: str, end_date: str) -> Vec<Transaction>
-    needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError } {
     budget.query_transactions(TransactionQuery {
         account: .Some(account.clone()), start: .Some(start_date.clone()), end: .Some(end_date.clone()), splits: .Grouped,
     })?

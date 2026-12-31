@@ -44,7 +44,7 @@ priv fn category_groups(hidden: Option<bool>) -> Vec<CategoryGroup> needs { sql.
 }
 
 pub fn Budget.get_category_groups(budget: Budget, hidden: Option<bool> = .None) -> Vec<CategoryGroup>
-    needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError } {
     provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
         let _ = cursor(budget)?
         category_groups(hidden)?
@@ -52,7 +52,7 @@ pub fn Budget.get_category_groups(budget: Budget, hidden: Option<bool> = .None) 
 }
 
 pub fn Budget.get_categories(budget: Budget, hidden: Option<bool> = .None) -> Vec<Category>
-    needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError } {
     provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
         let _ = cursor(budget)?
         let rows = categories()?
@@ -107,7 +107,7 @@ pub fn Budget.create_category(budget: Budget, category: NewCategory) -> str
 }
 
 pub fn Budget.update_category(budget: Budget, id: str, fields: CategoryPatch)
-    needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError } {
     provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
         mutate(budget, |mut edits: Changes| {
             let .Some(old) = sql"SELECT id, name, cat_group AS group_id, is_income, hidden FROM categories
@@ -126,7 +126,7 @@ pub fn Budget.update_category(budget: Budget, id: str, fields: CategoryPatch)
 }
 
 pub fn Budget.delete_category(budget: Budget, id: str, transfer: Option<str> = .None)
-    needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError } {
     provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
         mutate(budget, |mut edits: Changes| {
             require_row("categories", id)?

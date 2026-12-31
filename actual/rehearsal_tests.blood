@@ -59,7 +59,7 @@ priv fn live_trial(trial: Trial)
 test "a downloaded budget supports an idempotent native import and incremental sync" {
     provide { std.sys.Host } {
         if std.sys.Env.var("BLOODY_BUDGET_TRIAL") is .Some(input) {
-            provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            provide { tls.Disabled, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
                 live_trial(std.json.decode<Trial>(input)?)?
             }
         } else {
@@ -69,7 +69,7 @@ test "a downloaded budget supports an idempotent native import and incremental s
                 let settings = config()
                 settings.data_dir = temp.path()
                 sample_login()
-                http.ClientStubCtrl.on_bytes(.Get, .Exact { path: "/actual/sync/download-user-file" }, 200, sample_zip(temp.path())?)
+                http.ClientStubCtrl.on_bytes(.Get, .Exact { path: "/actual/sync/download-user-file" }, 200, sample_zip()?)
                 sample_receipt("{}")
                 let session = init(settings)?
                 let budget = session.download_budget("group")?

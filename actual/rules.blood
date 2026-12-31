@@ -71,7 +71,7 @@ priv fn rules(aliases: Map<str, str>) -> Vec<Rule> needs { sql.Db } fails { Erro
 }
 
 pub fn Budget.get_rules(budget: Budget) -> Vec<Rule>
-    needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError } {
     provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
         let _ = cursor(budget)?
         rules(mappings()?)?
@@ -79,7 +79,7 @@ pub fn Budget.get_rules(budget: Budget) -> Vec<Rule>
 }
 
 priv fn store_rule(budget: Budget, move rule: Rule, creating: bool) -> Rule
-    needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError } {
     if rule.stage == .Some("default") { rule.stage = .None }
     if rule.stage is .Some(stage) && stage != "pre" && stage != "post" { fail .InvalidRule }
     if rule.conditions_op != "and" && rule.conditions_op != "or" { fail .InvalidRule }
@@ -108,12 +108,12 @@ pub fn Budget.create_rule(budget: Budget, rule: Rule) -> Rule
 }
 
 pub fn Budget.update_rule(budget: Budget, rule: Rule) -> Rule
-    needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError } {
     store_rule(budget, rule.clone(), false)?
 }
 
 pub fn Budget.delete_rule(budget: Budget, id: str) -> bool
-    needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError } {
     provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
         mutate(budget, |mut edits: Changes| -> bool {
             let active = sql"SELECT 1 FROM rules WHERE id = $id AND tombstone = 0".scalar_opt<i64>()?.is_some()

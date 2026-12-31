@@ -188,7 +188,7 @@ priv fn budget_month(month: str) -> BudgetMonth needs { sql.Db, std.sys.Clock } 
 }
 
 pub fn Budget.get_budget_month(budget: Budget, month: str) -> BudgetMonth
-    needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError } {
     provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
         let _ = cursor(budget)?
         sql.tx(|mut tx: sql.Tx| -> BudgetMonth {
