@@ -3,7 +3,7 @@ amends "package://github.com/jdx/hk/releases/download/v2.19.0/hk@2.19.0#/Config.
 local checks = new Mapping<String, Step> {
   ["blood"] { check = "mise run check" }
   ["workflows"] { check = "actionlint" }
-  ["toolchain"] { check = "shellcheck tools/clang tools/check-source" }
+  ["toolchain"] { check = "shellcheck tools/check-source" }
 }
 
 hooks {
