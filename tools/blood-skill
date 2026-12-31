@@ -1,0 +1,39 @@
+#!/bin/sh
+set -eu
+
+cd "$(dirname "$0")/.."
+tool=github:anomalyco/blood
+pin=$(mise config get --file mise.toml "tools.$tool")
+skill=.agents/skills/blood
+
+stale() {
+    echo "Blood skill does not match $pin. Run mise install && tools/blood-skill sync" >&2
+    exit 1
+}
+
+case "${1-}" in
+    check) [ "v$(cat "$skill/.version")" = "$pin" ] || stale ;;
+    sync) ;;
+    *) echo "Usage: tools/blood-skill check|sync" >&2; exit 2 ;;
+esac
+
+release=$(mise where "$tool@$pin")
+bundle=$release/share/skill
+if [ "v$(cat "$bundle/.version")" != "$pin" ]; then
+    echo "Installed Blood skill in $bundle does not match $pin" >&2
+    exit 1
+fi
+
+if [ "$1" = sync ]; then
+    mkdir -p .agents/skills
+    stage=$(mktemp -d .agents/skills/.blood.XXXXXX)
+    trap 'rm -rf "$stage"' EXIT
+    cp -R "$bundle" "$stage/blood"
+    cp "$release/LICENSE" "$stage/blood.LICENSE"
+    rm -rf "$skill"
+    mv "$stage/blood" "$skill"
+    mv "$stage/blood.LICENSE" "$skill.LICENSE"
+fi
+
+diff -qr --no-dereference "$bundle" "$skill" || stale
+cmp "$release/LICENSE" "$skill.LICENSE" || stale
