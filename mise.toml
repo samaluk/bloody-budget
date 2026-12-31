@@ -23,3 +23,9 @@ run = [
   "mkdir -p .build",
   "blood --frozen build budgetcli.main --release -o .build/bloody-budget",
 ]
+
+[bootstrap.packages]
+"apt:clang" = { version = "latest", os = "linux" }
+"apt:lld" = { version = "latest", os = "linux" }
+"apt:libc6-dev" = { version = "latest", os = "linux" }
+"apt:git" = { version = "latest", os = "linux" }

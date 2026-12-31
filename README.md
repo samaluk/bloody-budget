@@ -4,11 +4,11 @@ A headless Blood library and CLI for [Actual Budget](https://actualbudget.org/).
 
 ## Try it locally
 
-Install [mise](https://mise.jdx.dev/), Clang 16+ and LLD on Linux. From the repository root, run the native suite with Blood 0.0.26.
+On Debian or Ubuntu, install [mise](https://mise.jdx.dev/) and review [the native dependencies](mise.toml). Bootstrap installs Clang, LLD and the pinned developer tools.
 
 ```sh
 mise trust
-mise install
+mise bootstrap --only packages,tools
 mise run check
 mise run build
 .build/bloody-budget --help
@@ -238,7 +238,7 @@ From the repository root on Linux with mise installed, run
 
 ```sh
 mise trust
-mise install
+mise bootstrap --only packages,tools
 cd bench
 mise trust
 mise install

@@ -20,14 +20,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Install native build tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang lld
       - uses: jdx/mise-action@52c224d3fd1306f28093070a2459b5ad26d3fcf7
         with:
           version: "2026.12.16"
           sha256: 18b1203efc742337a38bac69d0ad0e083ac1209c1f0f5ba63d69cce79d5cc3c5
+      - name: Install native build dependencies
+        run: mise bootstrap --only packages --update --yes
       - run: mise exec -- hk validate
       - name: Check and test with empty Blood caches
         env:
