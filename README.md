@@ -30,7 +30,9 @@ mise exec -- npm run test:recovery
 
 Each run starts Actual 26.12.0 on a random loopback port with a generated password and a temporary budget. The harness checks SQLite integrity and compares the cached Merkle tree with `@actual-app/crdt`. It shuts down the server and removes its temporary data on exit.
 
-`test:cli` builds the binary, previews an import, checks the saved purchase with a fresh official client and receives an edit in the next CLI process. It compares envelope and tracking budgets and typed queries with Actual, exercises edits and deletions, then drops a write receipt to verify recovery. The entire run downloads one ZIP.
+CLI rehearsals ask Blood for a frozen development build each time. Blood can print `ok: built` when it reuses the executable. The CLI preparation line reports whether the binary changed and how long package verification and build preparation took. Benchmarks use a separate release binary.
+
+`test:cli` previews an import, checks the saved purchase with a fresh official client and receives an edit in the next CLI process. It compares envelope and tracking budgets and typed queries with Actual, exercises edits and deletions, then drops a write receipt to verify recovery. The entire run downloads one ZIP.
 
 `test:encrypted` repeats the CLI rehearsal with a budget encrypted by the official client. It checks outgoing nonces, wrong passwords, a damaged ZIP, an invalid message tag and a missing key ID during a retry.
 
