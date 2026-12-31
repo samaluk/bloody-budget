@@ -4,7 +4,7 @@ A headless Blood library and CLI for [Actual Budget](https://actualbudget.org/).
 
 ## Try it locally
 
-Use [mise](https://mise.jdx.dev/) on Linux. From the repository root, run the native suite with Blood 0.0.26.
+Install [mise](https://mise.jdx.dev/), Clang 16+ and LLD on Linux. From the repository root, run the native suite with Blood 0.0.26.
 
 ```sh
 mise trust

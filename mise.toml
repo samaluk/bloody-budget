@@ -1,7 +1,5 @@
 [tools]
 "github:anomalyco/blood" = "v0.0.26"
-"conda:clang" = { version = "23.1.7", os = ["linux"] }
-"conda:lld" = { version = "23.1.7", os = ["linux"] }
 hk = "2.19.0"
 actionlint = "1.7.12"
 shellcheck = "0.12.0"
@@ -9,8 +7,6 @@ shellcheck = "0.12.0"
 [env]
 BLOOD_TOOLCHAIN_AUTO = "0"
 BLOOD_CPU = "generic"
-BLOOD_DIRECT_LD = "0"
-BLOOD_CC = "{{ config_root }}/tools/clang"
 
 [tasks.check]
 run = [
