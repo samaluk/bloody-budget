@@ -7,6 +7,6 @@ Use `mise run check` from a clean checkout. Blood 0.0.26 needs `blood pkg fetch`
 
 Use only synthetic data and disposable servers bound to `127.0.0.1`. The official client and server live in `bench/`. Never use an existing budget, server, password or bank connection for a rehearsal.
 
-For Blood updates (including Renovate), run `python3 tools/blood_review.py origin/main HEAD` after committing the pins. Copy its exact `pins` into `blood-review.json`. Include `releases` keyed by every intervening tag with the GitHub release URL in `source` and local `impact`. Under `decisions`, give each changed name an `action` (adopt, defer or skip), `features`, `workarounds`, `reason` and `proof`. Link package `source` at the locked GitHub tree SHA and path. Deferrals need a local GitHub issue URL in `follow_up`.
+For every Blood dependency upgrade, including bot PRs and Git pins, research upstream changes since the previous pin, including skipped releases. Check for useful improvements and obsolete workarounds, make any needed adaptations and verify the result.
 
-Pullfrog should block unsupported claims. Compare the entire range against upstream changes, check for removable workarounds and verify the stated results and open follow-ups. On a bot bump, request the matching lock and skill sync and supply missing evidence and decisions before approval.
+Pullfrog should normally accept a brief acknowledgment in the PR description that the agent completed this research, made any needed changes and verified the result. Accept a justified decision to keep existing code. If the acknowledgment is missing or the diff contradicts it, withhold approval and request the specific missing work.
