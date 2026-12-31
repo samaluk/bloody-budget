@@ -6,7 +6,7 @@ priv fn fixture(directory: str) -> Budget
     let settings = config()
     settings.data_dir = directory.clone()
     sample_login()
-    http.ClientStubCtrl.on_bytes(.Get, .Exact { path: "/actual/sync/download-user-file" }, 200, sample_zip(directory)?)
+    http.ClientStubCtrl.on_bytes(.Get, .Exact { path: "/actual/sync/download-user-file" }, 200, sample_zip()?)
     sample_receipt("{}")
     init(settings)?.download_budget("group")?
 }

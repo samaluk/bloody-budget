@@ -30,7 +30,7 @@ priv fn filters(file: Option<str>) -> actual.TransactionQuery
 }
 
 priv fn queries(budget: actual.Budget, action: QueryAction, json: bool) -> Output
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { actual.Error, sql.Error, std.sys.IoError, std.json.Bad } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { actual.Error, sql.Error, std.sys.IoError, std.json.Bad } {
     match action {
         .Rows { file, order, limit, offset } => {
             let sort: actual.TransactionOrder = match order {

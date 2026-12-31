@@ -1,5 +1,5 @@
 [tools]
-"github:anomalyco/blood" = "v0.0.26"
+"github:anomalyco/blood" = "v0.0.28"
 "conda:clang" = { version = "23.1.7", os = ["linux"] }
 "conda:lld" = { version = "23.1.7", os = ["linux"] }
 hk = "2.19.0"

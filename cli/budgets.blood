@@ -40,7 +40,7 @@ priv fn show_month(summary: actual.BudgetMonth) -> str {
 }
 
 priv fn budgets(budget: actual.Budget, action: BudgetAction, json: bool) -> Output
-    needs { std.sys.Fs, std.sys.Clock } fails { actual.Error, sql.Error, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { actual.Error, sql.Error, std.sys.IoError } {
     match action {
         .Months => {
             let months = budget.get_budget_months()?

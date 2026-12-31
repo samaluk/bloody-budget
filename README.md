@@ -4,7 +4,7 @@ A headless Blood library and CLI for [Actual Budget](https://actualbudget.org/).
 
 ## Try it locally
 
-Use [mise](https://mise.jdx.dev/) on Linux. From the repository root, run the native suite with Blood 0.0.26.
+Use [mise](https://mise.jdx.dev/) on Linux. From the repository root, run the native suite with Blood 0.0.28.
 
 ```sh
 mise trust
@@ -89,7 +89,9 @@ Use `--help` at any level. `import` and `transactions add` read a JSON array. Ac
 
 ## Use the library
 
-Pin a reviewed commit in the consuming Blood project's `package.blood`. Replace `REV` with its full Git SHA. With Blood 0.0.26, the HTTP package declares the process capability transitively. The library never starts a process.
+Pin a reviewed commit in the consuming Blood project's `package.blood`. Replace `REV` with its full Git SHA. With Blood 0.0.28, the HTTP package declares the process capability transitively. The library never starts a process.
+
+SQLite now seeds every connection, so callers of budget reads and writes need `std.sys.Random` alongside the filesystem and clock. `std.sys.Host` supplies all three. The example uses `tls.Disabled` for its loopback server. The CLI selects `tls.Unaudited` to retain experimental HTTPS support.
 
 ```blood
 Package {
@@ -99,13 +101,13 @@ Package {
         Dep { name: "actual", source: .Git { url: "https://github.com/samaluk/bloody-budget.git", rev: "REV", path: "actual" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
-        Grant { via: ["actual", "sql.sqlite"], caps: [.Clock, .Fs, .Stdio] }
-        Grant { via: ["actual", "sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+        Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
+        Grant { source: .Blood, via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { source: .Blood, via: ["actual", "sql.sqlite"], caps: [.Clock, .Fs, .Random, .Stdio] }
+        Grant { source: .Blood, via: ["actual", "sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
 }
 ```
@@ -120,7 +122,7 @@ struct Fixture { port: u16, password: str, group: str, directory: str, encryptio
 
 pub fn main() fails { actual.Error, sql.Error, std.sys.IoError, std.os.Errno, std.json.Bad } {
     provide {
-        std.sys.Host, http.DnsLookup,
+        std.sys.Host, tls.Disabled, http.DnsLookup,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
     } {
         let .Some(input) = std.sys.Env.var("BLOODY_BUDGET_TRIAL") else { fail .InvalidConfiguration }

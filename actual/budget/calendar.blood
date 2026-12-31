@@ -54,7 +54,7 @@ priv fn require_month(month: str, bounds: BudgetRange) -> i64 fails { Error } {
 }
 
 pub fn Budget.get_budget_months(budget: Budget) -> Vec<str>
-    needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError } {
     provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
         let _ = cursor(budget)?
         let bounds = budget_range()?

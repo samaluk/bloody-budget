@@ -1,19 +1,19 @@
 namespace actual
 
-priv fn sample_zip(directory: str) -> Vec<u8>
-    needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, std.sys.IoError, zip.Error } {
-    let path = std.path.join(directory, "seed.sqlite")
-    provide { sql.sqlite.Open(path, .{}) } {
-        sql.exec_script(SAMPLE_SCHEMA)?
-        sql.exec_script("INSERT INTO category_groups(id,name) VALUES('group1','Usual Expenses');
+priv fn sample_zip() -> Vec<u8>
+    needs { std.sys.Clock, std.sys.Random } fails { sql.Error, zip.Error } {
+    let image = provide { sql.sqlite.Memory } {
+        sql.exec_script("BEGIN; $SAMPLE_SCHEMA
+            INSERT INTO category_groups(id,name) VALUES('group1','Usual Expenses');
             INSERT INTO category_groups(id,name,is_income) VALUES('group2','Income',1);
             INSERT INTO accounts(id,name) VALUES('one','Everyday');
             INSERT INTO payees(id,name,transfer_acct) VALUES('transfer','','one');
             INSERT INTO payee_mapping(id,targetId) VALUES('transfer','transfer');
-            INSERT INTO accounts(id,name,tombstone) VALUES('two','Deleted',1)")?
+            INSERT INTO accounts(id,name,tombstone) VALUES('two','Deleted',1); COMMIT")?
+        sql.sqlite.Sqlite.export_bytes()?
     }
     let archive = zip.Archive.new()
-    archive.put("db.sqlite", std.sys.Fs.read(path)?, .Deflated)?
+    archive.put("db.sqlite", image, .Deflated)?
     archive.put("metadata.json", r#"{"budgetName":"Fixture","resetClock":true}"#, .Deflated)?
     archive.to_bytes()
 }
@@ -31,17 +31,20 @@ priv fn sample_receipt(tree: str) needs { http.ClientStubCtrl } {
 }
 
 test "a nested budget must pair its database and metadata unambiguously" {
-    provide { std.sys.Host } {
-        let temp = std.r#test.TempDir.new()?
-        defer temp.close_quiet()
-        let sample = extract(sample_zip(temp.path())?)?
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let sample = extract(sample_zip()?)?
         let nested = zip.Archive.new()
         nested.put("fixture/db.sqlite", sample.db, .Stored)?
         nested.put("elsewhere/metadata.json", r#"{"budgetName":"Wrong"}"#, .Stored)?
         let mixed: Result<Snapshot, Error> = try extract(nested.to_bytes())
         assert mixed is .Err(.InvalidArchive)
         nested.put("fixture/metadata.json", r#"{"budgetName":"Nested"}"#, .Stored)?
-        assert extract(nested.to_bytes())?.name == "Nested"
+        let selected = extract(nested.to_bytes())?
+        assert selected.name == "Nested"
+        let image = selected.db
+        provide { sql.sqlite.OpenBytes(move image, .{}) } {
+            assert sql"SELECT name FROM accounts WHERE id = 'one'".scalar<str>()? == "Everyday"
+        }
         nested.put("elsewhere/db.sqlite", sample.db, .Stored)?
         let ambiguous: Result<Snapshot, Error> = try extract(nested.to_bytes())
         assert ambiguous is .Err(.InvalidArchive)
@@ -60,10 +63,12 @@ test "an invalid snapshot cannot become a cache and a changed remote identity ca
         defer temp.close_quiet()
         let settings = config()
         settings.data_dir = std.path.join(temp.path(), "data")
-        let other = std.path.join(temp.path(), "other.sqlite")
-        provide { sql.sqlite.Open(other, .{}) } { sql.exec_script("CREATE TABLE other(id)")? }
+        let other = provide { sql.sqlite.Memory } {
+            sql.exec_script("CREATE TABLE other(id)")?
+            sql.sqlite.Sqlite.export_bytes()?
+        }
         let wrong = zip.Archive.new()
-        wrong.put("db.sqlite", std.sys.Fs.read(other)?, .Deflated)?
+        wrong.put("db.sqlite", other, .Deflated)?
         wrong.put("metadata.json", r#"{"budgetName":"Bad"}"#, .Deflated)?
         sample_login()
         http.ClientStubCtrl.on_bytes(.Get, .Exact { path: "/actual/sync/download-user-file" }, 200, wrong.to_bytes())
@@ -76,7 +81,7 @@ test "an invalid snapshot cannot become a cache and a changed remote identity ca
         for item in std.sys.Fs.list(settings.data_dir)? { assert item.name.ends_with(".lock") }
         http.ClientStubCtrl.clear_routes()
         sample_login()
-        http.ClientStubCtrl.on_bytes(.Get, .Exact { path: "/actual/sync/download-user-file" }, 200, sample_zip(temp.path())?)
+        http.ClientStubCtrl.on_bytes(.Get, .Exact { path: "/actual/sync/download-user-file" }, 200, sample_zip()?)
         sample_receipt("{}")
         let (budget, first) = session.open_budget("group")?
         assert first.downloaded && first.sync == SyncResult { rounds: 1 }
@@ -109,7 +114,7 @@ test "a busy writer and persistent receipt mismatch preserve the previous cursor
         let settings = config()
         settings.data_dir = temp.path()
         sample_login()
-        http.ClientStubCtrl.on_bytes(.Get, .Exact { path: "/actual/sync/download-user-file" }, 200, sample_zip(temp.path())?)
+        http.ClientStubCtrl.on_bytes(.Get, .Exact { path: "/actual/sync/download-user-file" }, 200, sample_zip()?)
         sample_receipt("{}")
         let session = init(settings)?
         let budget = session.download_budget("group")?
