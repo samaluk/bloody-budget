@@ -25,7 +25,7 @@ export async function verifyCli({ binary, root, server, group, password, encrypt
     })
     track(child)
     const finished = once(child, 'close')
-    child.stdin.end(input === undefined ? '' : JSON.stringify(input))
+    child.stdin.end(JSON.stringify(input))
     const [[code], out, err] = await Promise.all([finished, text(child.stdout), text(child.stderr)])
     track(undefined)
     assert.ok(!out.includes(password) && !err.includes(password), 'A password was printed')

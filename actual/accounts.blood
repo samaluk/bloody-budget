@@ -24,6 +24,7 @@ pub fn Budget.get_accounts(budget: Budget) -> Vec<Account>
 }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 pub struct AccountPatch {
     pub name: std.FieldPatch<str> = .Unchanged
     pub offbudget: std.FieldPatch<bool> = .Unchanged

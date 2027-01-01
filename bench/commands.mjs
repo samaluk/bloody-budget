@@ -23,6 +23,14 @@ export async function verifyCommands(run, visit, account) {
   const [id] = await run(['transactions', 'add', '--account', reserve], {
     input: [{ date: period + '-04', amount: -100, payee: alias, category: fuel, notes: 'Unedited' }],
   })
+  for (const [kind, target, patch] of [
+    ['accounts', reserve, { name: 'Unexpected', clsoed: true }],
+    ['categories', fuel, { name: 'Unexpected', hiden: true }],
+    ['transactions', id, { notes: 'Unexpected', amunt: -999 }],
+  ]) {
+    const failure = await run([kind, 'update', '--id', target], { input: patch, status: 2 })
+    assert.match(failure.error, /JSON/)
+  }
   const rows = () => api.getTransactions(reserve, '2000-01-01', '2200-01-01')
   await visit('created', async () => {
     assert.equal((await api.getAccounts()).find(a => a.id === reserve).name, 'Reserve')

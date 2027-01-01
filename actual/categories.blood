@@ -78,6 +78,7 @@ pub fn Budget.get_categories(budget: Budget, hidden: Option<bool> = .None) -> Ve
 pub struct NewCategory { pub name: str, pub group_id: str, pub is_income: bool = false, pub hidden: bool = false }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 pub struct CategoryPatch {
     pub name: std.FieldPatch<str> = .Unchanged
     pub group_id: std.FieldPatch<str> = .Unchanged

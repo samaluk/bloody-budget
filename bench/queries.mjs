@@ -29,8 +29,12 @@ export async function verifyQueries(run, visit, account) {
       const [summary] = (await api.aqlQuery(filtered.select(metrics))).data
       assert.deepEqual(await query(['totals'], { account, splits }), summary)
     }
-    const [child] = (await api.aqlQuery(base.filter({ is_child: true }).select(['category']))).data
-    assert.ok(child.category)
+    const [child] = (await api.aqlQuery(base.filter({ is_child: true }).select(['category', 'parent_id']))).data
+    assert.ok(child.category && child.parent_id)
+    const rejected = await run(['transactions', 'update', '--id', child.parent_id], {
+      status: 2, input: { subtransactions: [{ amount: -1000, categry: child.category }] },
+    })
+    assert.match(rejected.error, /JSON/)
     await compare(base.options({ splits: 'grouped' }).filter({ category: child.category }),
       { account, splits: 'grouped', category: child.category })
     await compare(base.filter({ amount: { $gte: -1234 } }).filter({ amount: { $lte: 0 } })

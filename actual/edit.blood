@@ -1,6 +1,7 @@
 namespace actual
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 pub struct TransactionPatch {
     pub account: std.FieldPatch<str> = .Unchanged
     pub date: std.FieldPatch<str> = .Unchanged

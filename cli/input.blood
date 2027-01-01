@@ -7,25 +7,27 @@ priv fn password_from_file(path: str) -> str needs { std.sys.Fs } fails { cli.Us
     if info.kind != .File || info.nlink != 1 || info.mode & 0o077 != 0 {
         fail cli.refuse("Use a private regular password file with mode 0600")
     }
-    let text = std.sys.Fs.read_regular_bounded_fd(fd, 65536)?.to_str()?
-    if text.ends_with("\r\n") { return text[0..text.len() - 2].clone() }
-    if text.ends_with("\n") { return text[0..text.len() - 1].clone() }
-    text
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, 65536)?
+    defer bytes.zeroize()
+    if std.bytes.ends_with(bytes.view_of(), "\r\n") { bytes.truncate_zeroize(bytes.len() - 2) }
+    else if std.bytes.ends_with(bytes.view_of(), "\n") { bytes.truncate_zeroize(bytes.len() - 1) }
+    bytes.to_str()?
 }
 
 priv fn credential(variable: str, path: Option<str>) -> Option<str>
     needs { std.sys.Fs, std.sys.Env } fails { cli.Usage, std.sys.IoError, std.Malformed } {
-    let secret = std.sys.Env.var_strict(variable)?
     let location = if path.is_some() { path.clone() } else { std.sys.Env.var_strict("${variable}_FILE")? }
+    let secret = std.sys.Env.var_strict(variable)?
     let value = if location is .Some(file) {
+        if secret.is_some() { clear_credential(move secret); fail cli.refuse("Choose either $variable or a password file") }
         if file.is_empty() { fail cli.refuse("Supply a nonempty password file path") }
-        if secret.is_some() { fail cli.refuse("Choose either $variable or a password file") }
         password_from_file(file)?
     } else {
-        let .Some(text) = secret else { return .None }
+        let .Some(text) = move secret else { return .None }
         text
     }
     if value.is_empty() || value.contains("\r") || value.contains("\n") || value.contains("\x00") {
+        std.text.zeroize(mut value)
         fail cli.refuse("The password must be one nonempty line")
     }
     .Some(value)
