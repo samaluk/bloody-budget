@@ -5,8 +5,9 @@ priv struct Incoming {
     priv matched: Option<u64> = .None
 }
 
-priv fn match_rows(mut batch: Vec<Incoming>, rows: [Entry], reimport: bool) fails { Error } {
-    let exact = Map.new<str, u64>()
+priv fn match_rows(mut batch: Vec<Incoming>, rows: [Entry], reimport: bool)
+    needs { std.sys.Random } fails { Error, std.sys.IoError } {
+    let exact = std.SecureMap.new<str, u64>()?
     let candidates = Map.new<i64, Vec<u64>>()
     let days = Vec.filled<i64>(rows.len(), 0)
     for i in 0..rows.len() {
@@ -15,14 +16,12 @@ priv fn match_rows(mut batch: Vec<Incoming>, rows: [Entry], reimport: bool) fail
             exact.insert(key.clone(), i)
         }
         if row.tombstone || row.is_child || row.parent_id.is_some() || row.starting_balance_flag { continue }
-        let indexes = candidates.remove(row.amount) ?? []
-        indexes.push(i)
-        candidates.insert(row.amount, indexes)
+        candidates.push_entry(row.amount, i)
         days[i] = day(date_text(row.date)?)?
     }
     let used = Set.new<u64>()
     for i in 0..batch.len() {
-        if batch[i].entry.imported_id is .Some(key) && exact.lookup(key) is .Some(index) {
+        if batch[i].entry.imported_id is .Some(key) && exact.get_cloned(key) is .Some(index) {
             batch[i].matched = .Some(index)
             let _ = used.insert(index)
         }
@@ -70,7 +69,12 @@ priv fn reconcile(mut changes: Changes, mut book: Catalog, row: Entry, entry: Im
         use_payee(mut changes, mut book, entry.payee)
         optional_text(mut changes, row.id, "description", entry.payee)
     }
-    if row.category.is_none() && !row.is_parent { optional_text(mut changes, row.id, "category", entry.category) }
+    if row.category.is_none() && !row.is_parent && entry.category is .Some(category) {
+        let internal = if row.transfer_id is .Some(pair) { same_budget(row.account, entry_by_id(pair)?.account)? } else { false }
+        if !internal {
+            put(mut changes, "transactions", row.id, "category", sql.text(category))
+        }
+    }
     if (row.notes ?? "").is_empty() && entry.notes != row.notes { optional_text(mut changes, row.id, "notes", entry.notes) }
     let clear = !row.cleared && entry.cleared == .Some(true)
     let date = date_repr(entry.date)?

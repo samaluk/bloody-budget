@@ -1,5 +1,6 @@
 namespace actual
 
+@std.Json(deny_unknown_fields)
 @derive(std.Json)
 pub struct Split {
     pub amount: i64

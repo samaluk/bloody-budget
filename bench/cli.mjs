@@ -25,7 +25,7 @@ export async function verifyCli({ binary, root, server, group, password, encrypt
     })
     track(child)
     const finished = once(child, 'close')
-    child.stdin.end(input === undefined ? '' : JSON.stringify(input))
+    child.stdin.end(JSON.stringify(input))
     const [[code], out, err] = await Promise.all([finished, text(child.stdout), text(child.stderr)])
     track(undefined)
     assert.ok(!out.includes(password) && !err.includes(password), 'A password was printed')
@@ -82,7 +82,9 @@ export async function verifyCli({ binary, root, server, group, password, encrypt
   assert.equal(result.ignored, 1)
   const path = join(root, 'batch.json')
   await writeFile(path, JSON.stringify(batch))
+  const beforeReplay = logs.length
   assert.equal((await run([...load, '--file', path])).ignored, 1)
+  assert.equal(logs.slice(beforeReplay).filter(call => call.path === '/sync/sync').length, 1)
   assert.equal(logs.filter(call => call.sent).length, 1)
   await verifyCache(directory, 'cli', 1)
   await visit('cli-reader', async () => {

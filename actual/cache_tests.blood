@@ -140,3 +140,31 @@ test "a busy writer and persistent receipt mismatch preserve the previous cursor
         provide { sql.sqlite.Open(path, .{}) } { assert cursor(budget)? == before }
     }
 }
+
+test "writers take the budget lock before inspecting SQLite and release it on cache errors" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let budget = fixture(temp.path())?
+        defer budget.shutdown()
+        let path = database_path(budget)?
+        let patch = AccountPatch { name: .Set("Changed") }
+        {
+            let held = acquire(budget)?
+            defer std.sys.Fs.close_quiet(move held)
+            std.sys.Fs.rename(path, "$path.saved")?
+            let busy = try { budget.update_account("one", patch)?; false } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => true,
+                _ => ?,
+            }
+            assert busy
+        }
+        let missing = try { budget.update_account("one", patch)?; false } catch {
+            Error.InvalidCache => true, _ => ?,
+        }
+        assert missing && !std.sys.Fs.exists(path)?
+        std.sys.Fs.rename("$path.saved", path)?
+        budget.update_account("one", patch)?
+        assert budget.get_accounts()?[0].name == "Changed"
+    }
+}

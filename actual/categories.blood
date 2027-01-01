@@ -46,23 +46,31 @@ priv fn category_groups(hidden: Option<bool>) -> Vec<CategoryGroup> needs { sql.
 pub fn Budget.get_category_groups(budget: Budget, hidden: Option<bool> = .None) -> Vec<CategoryGroup>
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError } {
     provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
-        let _ = cursor(budget)?
-        category_groups(hidden)?
+        sql.tx(|mut tx: sql.Tx| -> Vec<CategoryGroup> {
+            provide { sql.InTx(tx.id()) } {
+                let _ = cursor(budget)?
+                category_groups(hidden)?
+            }
+        })?
     }
 }
 
 pub fn Budget.get_categories(budget: Budget, hidden: Option<bool> = .None) -> Vec<Category>
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError } {
     provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
-        let _ = cursor(budget)?
-        let rows = categories()?
-        if hidden == .Some(false) {
-            let visible = sql"SELECT id FROM category_groups WHERE hidden = 0 AND tombstone = 0".query_as<Id>()?
-            let groups = Set.new<str>()
-            for group in visible { let _ = groups.insert(group.id.clone()) }
-            return [c.clone() for c in rows if !c.hidden && groups.contains(c.group_id)]
-        }
-        [c.clone() for c in rows if hidden.is_none() || c.hidden]
+        sql.tx(|mut tx: sql.Tx| -> Vec<Category> {
+            provide { sql.InTx(tx.id()) } {
+                let _ = cursor(budget)?
+                let rows = categories()?
+                if hidden == .Some(false) {
+                    let visible = sql"SELECT id FROM category_groups WHERE hidden = 0 AND tombstone = 0".query_as<Id>()?
+                    let groups = Set.new<str>()
+                    for group in visible { let _ = groups.insert(group.id.clone()) }
+                    return [c.clone() for c in rows if !c.hidden && groups.contains(c.group_id)]
+                }
+                [c.clone() for c in rows if hidden.is_none() || c.hidden]
+            }
+        })?
     }
 }
 
@@ -70,6 +78,7 @@ pub fn Budget.get_categories(budget: Budget, hidden: Option<bool> = .None) -> Ve
 pub struct NewCategory { pub name: str, pub group_id: str, pub is_income: bool = false, pub hidden: bool = false }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 pub struct CategoryPatch {
     pub name: std.FieldPatch<str> = .Unchanged
     pub group_id: std.FieldPatch<str> = .Unchanged
@@ -89,6 +98,8 @@ priv fn category_name(id: str, name: str, group: str) -> str needs { sql.Db } fa
 
 pub fn Budget.create_category(budget: Budget, category: NewCategory) -> str
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError, std.os.Errno } {
+    let lock = acquire(budget)?
+    defer std.sys.Fs.close_quiet(move lock)
     provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
         mutate(budget, |mut edits: Changes| -> str {
             let name = category_name("", category.name, category.group_id)?
@@ -108,6 +119,8 @@ pub fn Budget.create_category(budget: Budget, category: NewCategory) -> str
 
 pub fn Budget.update_category(budget: Budget, id: str, fields: CategoryPatch)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError } {
+    let lock = acquire(budget)?
+    defer std.sys.Fs.close_quiet(move lock)
     provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
         mutate(budget, |mut edits: Changes| {
             let .Some(old) = sql"SELECT id, name, cat_group AS group_id, is_income, hidden FROM categories
@@ -127,6 +140,8 @@ pub fn Budget.update_category(budget: Budget, id: str, fields: CategoryPatch)
 
 pub fn Budget.delete_category(budget: Budget, id: str, transfer: Option<str> = .None)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError } {
+    let lock = acquire(budget)?
+    defer std.sys.Fs.close_quiet(move lock)
     provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
         mutate(budget, |mut edits: Changes| {
             require_row("categories", id)?

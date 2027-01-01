@@ -17,8 +17,12 @@ priv fn payees() -> Vec<Payee> needs { sql.Db } fails { sql.Error } {
 pub fn Budget.get_payees(budget: Budget) -> Vec<Payee>
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError } {
     provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
-        let _ = cursor(budget)?
-        payees()?
+        sql.tx(|mut tx: sql.Tx| -> Vec<Payee> {
+            provide { sql.InTx(tx.id()) } {
+                let _ = cursor(budget)?
+                payees()?
+            }
+        })?
     }
 }
 
@@ -30,6 +34,8 @@ priv fn insert_payee(mut edits: Changes, id: str, name: str, transfer: Option<st
 
 pub fn Budget.create_payee(budget: Budget, name: str) -> str
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError, std.os.Errno } {
+    let lock = acquire(budget)?
+    defer std.sys.Fs.close_quiet(move lock)
     provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
         mutate(budget, |mut edits: Changes| -> str {
             let id = std.Uuid.v4()?.text()
@@ -46,6 +52,8 @@ priv fn require_payee(id: str) needs { sql.Db } fails { Error, sql.Error } {
 
 pub fn Budget.update_payee(budget: Budget, id: str, name: str)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError } {
+    let lock = acquire(budget)?
+    defer std.sys.Fs.close_quiet(move lock)
     provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
         mutate(budget, |mut edits: Changes| {
             require_payee(id)?
@@ -56,6 +64,8 @@ pub fn Budget.update_payee(budget: Budget, id: str, name: str)
 
 pub fn Budget.delete_payee(budget: Budget, id: str)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError } {
+    let lock = acquire(budget)?
+    defer std.sys.Fs.close_quiet(move lock)
     provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
         mutate(budget, |mut edits: Changes| {
             require_payee(id)?
@@ -84,6 +94,8 @@ priv fn redirect(mut edits: Changes, kind: Mapping, id: str, target: str)
 
 pub fn Budget.merge_payees(budget: Budget, target: str, ids: [str])
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError } {
+    let lock = acquire(budget)?
+    defer std.sys.Fs.close_quiet(move lock)
     provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
         mutate(budget, |mut edits: Changes| {
             require_payee(target)?
