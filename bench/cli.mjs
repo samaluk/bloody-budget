@@ -82,7 +82,9 @@ export async function verifyCli({ binary, root, server, group, password, encrypt
   assert.equal(result.ignored, 1)
   const path = join(root, 'batch.json')
   await writeFile(path, JSON.stringify(batch))
+  const beforeReplay = logs.length
   assert.equal((await run([...load, '--file', path])).ignored, 1)
+  assert.equal(logs.slice(beforeReplay).filter(call => call.path === '/sync/sync').length, 1)
   assert.equal(logs.filter(call => call.sent).length, 1)
   await verifyCache(directory, 'cli', 1)
   await visit('cli-reader', async () => {

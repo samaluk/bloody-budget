@@ -105,12 +105,11 @@ priv fn add_parts(mut changes: Changes, book: Catalog, id: str, input: ImportTra
     put(mut changes, "transactions", id, "error", split_error(difference))
 }
 
-priv fn add_entry(mut changes: Changes, mut book: Catalog, move input: ImportTransaction, order: i64,
+priv fn add_entry(mut changes: Changes, mut book: Catalog, input: ImportTransaction, order: i64,
     options: ImportOptions, mut result: ImportResult)
     needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.os.Errno } {
     let id = std.Uuid.v4()?.text()
     let split = !input.subtransactions.is_empty()
-    if input.cleared.is_none() { input.cleared = .Some(options.default_cleared) }
     use_payee(mut changes, mut book, input.payee)
     post(mut changes, book, id, input, order, options.run_transfers && !split)?
     result.added.push(id.clone())
@@ -130,7 +129,7 @@ priv fn import_batch(budget: Budget, account: str, rows: [ImportTransaction], op
         mutate(budget, |mut changes: Changes| -> ImportResult {
             let book = catalog(account)?
             let rules = ranked_rules(book)?
-            let seen = Set.new<str>()
+            let seen = std.SecureMap.new<str, bool>()?
             let batch = Vec.new<Incoming>()
             let result = ImportResult {}
             for input in rows {
@@ -138,9 +137,9 @@ priv fn import_batch(budget: Budget, account: str, rows: [ImportTransaction], op
                 normalize(mut book, mut entry, options.payee_name_normalization == "title-case")?
                 if !run_rules(mut entry, mut book, rules)? { result.ignored += 1; continue }
                 if entry.schedule is .Some(id) && !rules.schedules.contains(id) { require_row("schedules", id)? }
-                if match_existing && entry.imported_id is .Some(key) && !seen.insert(key.clone()) {
-                    result.ignored += 1
-                    continue
+                if match_existing && entry.imported_id is .Some(key) {
+                    if seen.contains(key) { result.ignored += 1; continue }
+                    seen.insert(key.clone(), true)
                 }
                 batch.push(Incoming { entry })
             }
@@ -150,12 +149,13 @@ priv fn import_batch(budget: Budget, account: str, rows: [ImportTransaction], op
                 match_rows(mut batch, existing, reimport_deleted(account, options.reimport_deleted)?)?
             }
             let now = std.sys.Clock.wall().ns / 1_000_000
-            for item in batch {
+            for item in mut batch {
                 if item.matched is .Some(index) {
                     reconcile(mut changes, mut book, existing[index], item.entry, options, mut result)?
                 } else {
+                    if item.entry.cleared.is_none() { item.entry.cleared = .Some(options.default_cleared) }
                     let order = now - result.added.len().to_i64() * 1024
-                    add_entry(mut changes, mut book, item.entry.clone(), order, options, mut result)?
+                    add_entry(mut changes, mut book, item.entry, order, options, mut result)?
                 }
             }
             if options.dry_run { changes.cells.clear() }

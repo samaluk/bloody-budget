@@ -97,3 +97,28 @@ test "deleted bank entries follow the account preference unless overridden" {
         assert budget.import_transactions("one", batch)?.ignored == 1 && budget.get_account_balance("one")? == 1234
     }
 }
+
+test "replaying a transfer preserves the budget boundary without publishing changes" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let budget = fixture(temp.path())?
+        defer budget.shutdown()
+        let food = budget.create_category(.{ name: "Food", group_id: "group1" })?
+        for outside in [false, true] {
+            let account = budget.create_account(.{ name: "From $outside", offbudget: outside })?
+            let batch = [ImportTransaction { date: "2026-01-01", amount: -100, imported_id: .Some("bank"),
+                payee: .Some("transfer"), category: .Some(food.clone()) }]
+            let first = budget.import_transactions(account, batch)?
+            assert first.added.len() == 1
+            let path = database_path(budget)?
+            let before = provide { sql.sqlite.Open(path, .{}) } { since(EPOCH)? }
+            assert budget.import_transactions(account, batch)? == ImportResult { ignored: 1 }
+            provide { sql.sqlite.Open(path, .{}) } { assert since(EPOCH)? == before }
+            let rows = budget.get_transactions(account, "2026-01-01", "2026-01-01")?
+            assert rows.len() == 1 && rows[0].id == first.added[0] && rows[0].transfer_id.is_some()
+            assert rows[0].category == (if outside { .Some(food.clone()) } else { .None })
+        }
+        assert budget.get_account_balance("one", .Some("2026-01-01"))? == 200
+    }
+}
