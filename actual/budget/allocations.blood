@@ -50,6 +50,8 @@ pub fn Budget.set_budget_amount(budget: Budget, month: str, category: str, amoun
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError } {
     let index = parse_month(month)?
     let value = budget_amount(amount)?
+    let lock = acquire(budget)?
+    defer std.sys.Fs.close_quiet(move lock)
     provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
         mutate(budget, |mut edits: Changes| {
             require_row("categories", category)?
@@ -64,6 +66,8 @@ pub fn Budget.set_budget_amount(budget: Budget, month: str, category: str, amoun
 
 pub fn Budget.set_budget_carryover(budget: Budget, month: str, category: str, flag: bool)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError } {
+    let lock = acquire(budget)?
+    defer std.sys.Fs.close_quiet(move lock)
     provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
         mutate(budget, |mut edits: Changes| {
             let range = budget_range()?
@@ -87,6 +91,8 @@ pub fn Budget.set_budget_carryover(budget: Budget, month: str, category: str, fl
 pub fn Budget.hold_budget_for_next_month(budget: Budget, month: str, amount: i64) -> bool
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError } {
     if budget_amount(amount)? <= 0 { fail .InvalidAmount }
+    let lock = acquire(budget)?
+    defer std.sys.Fs.close_quiet(move lock)
     provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
         mutate(budget, |mut edits: Changes| -> bool {
             let summary = budget_month(month)?
@@ -101,6 +107,8 @@ pub fn Budget.hold_budget_for_next_month(budget: Budget, month: str, amount: i64
 
 pub fn Budget.reset_budget_hold(budget: Budget, month: str)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError } {
+    let lock = acquire(budget)?
+    defer std.sys.Fs.close_quiet(move lock)
     provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
         mutate(budget, |mut edits: Changes| {
             let _ = require_month(month, budget_range()?)?

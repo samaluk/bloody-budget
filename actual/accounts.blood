@@ -13,9 +13,13 @@ pub struct Account {
 pub fn Budget.get_accounts(budget: Budget) -> Vec<Account>
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, std.sys.IoError, Error } {
     provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
-        let _ = cursor(budget)?
-        sql"SELECT id, name, offbudget, closed, balance_current, account_group_id
-            FROM accounts WHERE tombstone = 0 ORDER BY sort_order, name".query_as<Account>()?
+        sql.tx(|mut tx: sql.Tx| -> Vec<Account> {
+            provide { sql.InTx(tx.id()) } {
+                let _ = cursor(budget)?
+                sql"SELECT id, name, offbudget, closed, balance_current, account_group_id
+                    FROM accounts WHERE tombstone = 0 ORDER BY sort_order, name".query_as<Account>()?
+            }
+        })?
     }
 }
 
@@ -30,6 +34,8 @@ pub struct AccountPatch {
 
 pub fn Budget.update_account(budget: Budget, id: str, fields: AccountPatch)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError } {
+    let lock = acquire(budget)?
+    defer std.sys.Fs.close_quiet(move lock)
     provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
         mutate(budget, |mut edits: Changes| {
             require_row("accounts", id)?
@@ -73,6 +79,8 @@ priv fn opening_balance(mut edits: Changes, id: str, account: NewAccount)
 
 pub fn Budget.create_account(budget: Budget, account: NewAccount) -> str
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError, std.os.Errno } {
+    let lock = acquire(budget)?
+    defer std.sys.Fs.close_quiet(move lock)
     provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
         mutate(budget, |mut edits: Changes| -> str {
             let id = std.Uuid.v4()?.text()
@@ -96,9 +104,13 @@ priv fn balance(id: str, cutoff: i64) -> i64 needs { sql.Db } fails { sql.Error 
 pub fn Budget.get_account_balance(budget: Budget, id: str, cutoff: Option<str> = .None) -> i64
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError } {
     provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
-        let _ = cursor(budget)?
-        require_row("accounts", id)?
-        balance(id, date_repr(cutoff ?? today())?)?
+        sql.tx(|mut tx: sql.Tx| -> i64 {
+            provide { sql.InTx(tx.id()) } {
+                let _ = cursor(budget)?
+                require_row("accounts", id)?
+                balance(id, date_repr(cutoff ?? today())?)?
+            }
+        })?
     }
 }
 
@@ -115,6 +127,8 @@ priv fn remove_account(mut edits: Changes, id: str) needs { sql.Db } fails { Err
 
 pub fn Budget.delete_account(budget: Budget, id: str)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError } {
+    let lock = acquire(budget)?
+    defer std.sys.Fs.close_quiet(move lock)
     provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
         mutate(budget, |mut edits: Changes| {
             require_row("accounts", id)?
@@ -136,6 +150,8 @@ pub struct CloseOptions {
 
 pub fn Budget.close_account(budget: Budget, id: str, options: CloseOptions = .{})
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError, std.os.Errno } {
+    let lock = acquire(budget)?
+    defer std.sys.Fs.close_quiet(move lock)
     provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
         mutate(budget, |mut edits: Changes| {
             require_row("accounts", id)?

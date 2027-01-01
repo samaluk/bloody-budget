@@ -125,6 +125,8 @@ priv fn reimport_deleted(account: str, setting: Option<bool>) -> bool needs { sq
 priv fn import_batch(budget: Budget, account: str, rows: [ImportTransaction], options: ImportOptions, match_existing: bool) -> ImportResult
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError, std.os.Errno } {
     if options.payee_name_normalization != "title-case" && options.payee_name_normalization != "original" { fail .InvalidField }
+    let lock = acquire(budget)?
+    defer std.sys.Fs.close_quiet(move lock)
     provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
         mutate(budget, |mut changes: Changes| -> ImportResult {
             let book = catalog(account)?

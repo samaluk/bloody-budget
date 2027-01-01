@@ -50,6 +50,8 @@ priv fn remove_entry(mut edits: Changes, row: Entry) needs { sql.Db } fails { Er
 
 pub fn Budget.delete_transaction(budget: Budget, id: str)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError } {
+    let lock = acquire(budget)?
+    defer std.sys.Fs.close_quiet(move lock)
     provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
         mutate(budget, |mut edits: Changes| {
             let row = entry_by_id(id)?
@@ -107,6 +109,8 @@ priv fn edit_split(mut edits: Changes, book: Catalog, row: Entry, next: Entry, r
 
 pub fn Budget.update_transaction(budget: Budget, id: str, fields: TransactionPatch)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.sys.IoError, std.os.Errno } {
+    let lock = acquire(budget)?
+    defer std.sys.Fs.close_quiet(move lock)
     provide { sql.sqlite.Open(database_path(budget)?, .{}) } {
         mutate(budget, |mut edits: Changes| {
             let row = entry_by_id(id)?
